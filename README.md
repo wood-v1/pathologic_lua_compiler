@@ -1,0 +1,101 @@
+# pathologic_lua_compiler
+
+Small experimental compiler for a typed Lua-like DSL that targets Pathologic script `.bin`. The project aims to provide simple and readable code for compiling scripts, making mod development easier.
+
+Compiled scripts are compatible only with Pathologic Classic HD.
+
+## Build
+
+The compiler needs a local checkout of the original `pathologic_re` repository:
+[https://github.com/gr0grig/pathologic_re](https://github.com/gr0grig/pathologic_re)
+
+```powershell
+python .\compiler.py .\examples\ppmm_stats_effect.lua `
+  -o .\out `
+  --pathologic-re C:\Modding\Pathologic\pathologic_re
+```
+
+Instead of `--pathologic-re`, you can set `PATHOLOGIC_RE_ROOT`.
+
+Output files:
+
+- `*.compiled.asm`
+- `*.bin`
+
+## Lua DSL
+
+One source file may contain imports plus one top-level definition:
+
+- `module Name do ... end`
+- `task Name do ... end`
+- `maintask Name do ... end`
+- `maintask Name extends BaseTask do .. end`
+
+Minimal example:
+
+```lua
+import "std"
+import "timed_loop"
+
+maintask TEffect extends TimedLoop do
+  var float timer
+
+  function init() -> void
+    super.init(12)
+  end
+
+  function Tick(dt: float) -> bool
+    timer = timer + dt
+    return false
+  end
+end
+```
+
+Dynamic tiredness property change in timed loop at `examples/ppmm_stats_effect.lua` is taken from [https://github.com/wood-v1/PathologicPlayerMovementMod](https://github.com/wood-v1/PathologicPlayerMovementMod)
+
+Supported pieces of the language:
+
+- imports from `<source dir>/<name>.lua` and `modules/<name>.lua`
+- task vars: `var bool`
+- locals: `local dt: float = 0.3`
+- functions with typed params and return type
+- `if`, `while`, `return`, `continue`
+- expressions: names, numbers, strings, booleans, unary `not` / `-`, arithmetic, comparisons, calls
+- `super.method(...)`
+- intrinsic `index(vectorExpr, numericLiteral)`
+
+`continue` is a DSL extension for convenience and is not part of standard Lua.
+
+Types currently used by the compiler:
+
+- `void`
+- `bool`
+- `int`
+- `float`
+- `string`
+- `object`
+- `Vector`
+
+## Native Functions
+
+Statement-form native calls are supported:
+
+```lua
+native.sync()
+native.GetGameTime(timeValue)
+native.Trace("hello")
+```
+
+Statement-form object calls are also supported:
+
+```lua
+data.add(amount)
+```
+
+## Incomplete
+
+- The compiler supports only one `maintask` per file.
+- The backend still works more reliably when a complex expression is first assigned to a local variable and then passed to the call.
+- Event binding is hardcoded by method name; currently only `OnTrigger(...)` maps to event `26`.
+- Assignment works only for simple names, not arbitrary member targets.
+- Locals are effectively function-scoped; real block scoping and shadowing are not modeled.
