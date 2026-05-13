@@ -156,3 +156,9 @@ class Attribute(Expr):
 class Call(Expr):
     callee: Expr
     args: list[Expr]
+
+
+@dataclass
+class RunCall(Expr):
+    task_name: str
+    args: list[Expr]

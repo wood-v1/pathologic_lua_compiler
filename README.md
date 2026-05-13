@@ -63,6 +63,7 @@ Supported pieces of the language:
 - `if`, `while`, `return`, `continue`
 - expressions: names, numbers, strings, booleans, unary `not` / `-`, arithmetic, comparisons, calls, qualified consts like `std.EventId`
 - `super.method(...)`
+- `run TaskName(...)` to switch the active reusable task and call its `init(...)`
 - intrinsic `index(vectorExpr, numericLiteral)`
 
 `continue` is a DSL extension for convenience and is not part of standard Lua.
@@ -95,6 +96,11 @@ Statement-form object calls are also supported:
 ```lua
 data.add(amount)
 ```
+
+Reusable task examples live in:
+
+- `examples/task_echo_main.lua`
+- `examples/task_echo_worker.lua`
 
 ## Incomplete
 

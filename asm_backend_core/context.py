@@ -17,6 +17,7 @@ from .dsl_runtime import (
     Name,
     Number,
     ReturnStmt,
+    RunCall,
     Stmt,
     StringLit,
     UnaryOp,
@@ -31,7 +32,16 @@ if TYPE_CHECKING:
 
 
 class FunctionCompileContext:
-    def __init__(self, owner: ScriptCompiler, symbol: FunctionSymbol, call_mode: str):
+    def __init__(
+        self,
+        owner: ScriptCompiler,
+        symbol: FunctionSymbol,
+        call_mode: str,
+        task_var_map: Optional[dict[str, VarLocation]] = None,
+        scope_const_map: Optional[dict[str, ConstValue]] = None,
+        method_symbols: Optional[dict[str, FunctionSymbol]] = None,
+        super_symbols: Optional[dict[str, FunctionSymbol]] = None,
+    ):
         self.owner = owner
         self.asm = owner.asm
         self.symbol = symbol
@@ -43,11 +53,10 @@ class FunctionCompileContext:
             for index, (decl_id, _, type_name) in enumerate(self.locals)
         }
         self.param_map = {name: VarLocation("param", index, type_name) for index, (name, type_name) in enumerate(symbol.params)}
-        self.task_var_map = {
-            name: VarLocation("task", index, type_name)
-            for index, (name, type_name) in enumerate(owner.task_vars)
-        }
-        self.scope_const_map = self._build_scope_const_map()
+        self.task_var_map = task_var_map or {}
+        self.scope_const_map = scope_const_map if scope_const_map is not None else self._build_scope_const_map()
+        self.method_symbols = method_symbols or {}
+        self.super_symbols = super_symbols or {}
         self.local_scope_stack: list[dict[str, VarLocation]] = [{}]
         self.loop_continue_labels: list[str] = []
 
@@ -59,8 +68,6 @@ class FunctionCompileContext:
         self.frame_size = (1 if self.has_return_slot else 0) + len(symbol.params) + len(self.locals)
 
     def _build_scope_const_map(self) -> dict[str, ConstValue]:
-        if self.symbol.kind == "task_method":
-            return self.owner.task_const_values
         if self.symbol.kind.startswith("module_function:"):
             module_name = self.symbol.kind.split(":", 1)[1]
             return self.owner.module_const_values.get(module_name, {})
@@ -178,10 +185,14 @@ class FunctionCompileContext:
         self.temp_depth -= 1
 
     def compile_call_stmt(self, expr: Expr) -> None:
-        if not isinstance(expr, Call):
-            raise ValueError("Only call expressions may be used as standalone statements")
-        target = self.resolve_call_target(expr.callee)
-        self.emit_call(target, expr.args, expect_result=False)
+        if isinstance(expr, Call):
+            target = self.resolve_call_target(expr.callee)
+            self.emit_call(target, expr.args, expect_result=False)
+            return
+        if isinstance(expr, RunCall):
+            self.emit_run_call(expr, expect_result=False)
+            return
+        raise ValueError("Only call expressions may be used as standalone statements")
 
     def compile_expr(self, expr: Expr) -> str:
         if isinstance(expr, Name):
@@ -280,6 +291,9 @@ class FunctionCompileContext:
                 return self.infer_expr_type(expr)
             raise ValueError(f"Unsupported binary operator: {expr.op}")
 
+        if isinstance(expr, RunCall):
+            return self.emit_run_call(expr, expect_result=True)
+
         if isinstance(expr, Call):
             target = self.resolve_call_target(expr.callee)
             return self.emit_call(target, expr.args, expect_result=True)
@@ -348,6 +362,14 @@ class FunctionCompileContext:
             return "void"
 
         return self.emit_internal_call(target, args, expect_result)
+
+    def emit_run_call(self, expr: RunCall, expect_result: bool) -> str:
+        runtime, target = self.owner.build_run_call_target(expr.task_name)
+        if self.owner.active_task_location is not None:
+            self.asm.emit(
+                f"{self.ref_for_location(self.owner.active_task_location)} = (int) {runtime.task_id}"
+            )
+        return self.emit_internal_call(target, expr.args, expect_result)
 
     def emit_internal_call(self, target: CallTarget, args: list[Expr], expect_result: bool) -> str:
         if target.label is None:
@@ -572,7 +594,7 @@ class FunctionCompileContext:
             if callee.value == "index":
                 return CallTarget("index", callee.value, None, (), "float")
 
-            task_symbol = self.owner.task_method_symbols.get(callee.value)
+            task_symbol = self.method_symbols.get(callee.value)
             if task_symbol is not None:
                 return CallTarget("internal", callee.value, task_symbol.label, task_symbol.params, task_symbol.return_type)
 
@@ -591,7 +613,7 @@ class FunctionCompileContext:
                 return CallTarget("native", callee.name, None, (), "void")
 
             if isinstance(callee.base, Name) and callee.base.value == "super":
-                base_symbol = self.owner.base_method_symbols.get(callee.name)
+                base_symbol = self.super_symbols.get(callee.name)
                 if base_symbol is None:
                     raise ValueError(f"Unknown super method {callee.name}")
                 return CallTarget("internal", callee.name, base_symbol.label, base_symbol.params, base_symbol.return_type)
@@ -634,6 +656,9 @@ class FunctionCompileContext:
             return left_type
         if isinstance(expr, Call):
             target = self.resolve_call_target(expr.callee)
+            return target.return_type
+        if isinstance(expr, RunCall):
+            _, target = self.owner.build_run_call_target(expr.task_name)
             return target.return_type
         raise ValueError(f"Unable to infer expression type for {expr!r}")
 

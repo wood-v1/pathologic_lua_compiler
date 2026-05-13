@@ -20,6 +20,7 @@ try:
         Param,
         Program,
         ReturnStmt,
+        RunCall,
         StringLit,
         Stmt,
         TaskDef,
@@ -48,6 +49,7 @@ except ImportError:
         Param,
         Program,
         ReturnStmt,
+        RunCall,
         StringLit,
         Stmt,
         TaskDef,
@@ -75,6 +77,7 @@ KEYWORDS = {
     "module",
     "not",
     "return",
+    "run",
     "then",
     "true",
     "var",
@@ -490,6 +493,19 @@ class Parser:
         if self.at("IDENT"):
             self.advance()
             return Name(tok.value)
+        if self.at("run"):
+            self.advance()
+            task_name = self.expect("IDENT").value
+            self.expect("(")
+            args: list[Expr] = []
+            if not self.at(")"):
+                while True:
+                    args.append(self.parse_expr())
+                    if not self.at(","):
+                        break
+                    self.advance()
+            self.expect(")")
+            return RunCall(task_name, args)
         if self.at("("):
             self.advance()
             expr = self.parse_expr()
