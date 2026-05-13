@@ -23,6 +23,7 @@ class Program:
 @dataclass
 class ModuleDef:
     name: str
+    consts: list["ConstDef"]
     functions: list["FunctionDef"]
 
 
@@ -30,6 +31,12 @@ class ModuleDef:
 class TaskVar:
     type_name: str
     name: str
+
+
+@dataclass
+class ConstDef:
+    name: str
+    value: "Expr"
 
 
 @dataclass
@@ -43,6 +50,7 @@ class TaskDef:
     name: str
     base_name: Optional[str]
     vars: list[TaskVar]
+    consts: list[ConstDef]
     functions: list["FunctionDef"]
 
 

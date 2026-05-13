@@ -1,4 +1,6 @@
 module std do
+  const c_PlayerTirednessChangeEvent = 11
+
   function absf(value: float) -> float
     if value < 0 then
       return -value
@@ -37,6 +39,6 @@ module std do
     local data: object
     native.CreateFloatVector(data)
     data.add(amount)
-    native.SendWorldWndMessage(11, data)
+    native.SendWorldWndMessage(c_PlayerTirednessChangeEvent, data)
   end
 end

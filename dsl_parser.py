@@ -7,6 +7,7 @@ try:
         BinaryOp,
         BoolLit,
         Call,
+        ConstDef,
         ContinueStmt,
         Expr,
         ExprStmt,
@@ -34,6 +35,7 @@ except ImportError:
         BinaryOp,
         BoolLit,
         Call,
+        ConstDef,
         ContinueStmt,
         Expr,
         ExprStmt,
@@ -65,6 +67,7 @@ KEYWORDS = {
     "false",
     "function",
     "continue",
+    "const",
     "if",
     "import",
     "local",
@@ -214,11 +217,15 @@ class Parser:
         self.expect("module")
         name = self.expect("IDENT").value
         self.expect("do")
+        consts: list[ConstDef] = []
         functions: list[FunctionDef] = []
         while not self.at("end", "EOF"):
+            if self.at("const"):
+                consts.append(self.parse_const())
+                continue
             functions.append(self.parse_function())
         self.expect("end")
-        return ModuleDef(name=name, functions=functions)
+        return ModuleDef(name=name, consts=consts, functions=functions)
 
     def parse_task(self, keyword: str) -> TaskDef:
         self.expect(keyword)
@@ -229,15 +236,25 @@ class Parser:
             base_name = self.expect("IDENT").value
         self.expect("do")
         vars_: list[TaskVar] = []
+        consts: list[ConstDef] = []
         functions: list[FunctionDef] = []
         while not self.at("end", "EOF"):
             if self.at("var"):
                 self.advance()
                 vars_.append(TaskVar(self.expect("IDENT").value, self.expect("IDENT").value))
                 continue
+            if self.at("const"):
+                consts.append(self.parse_const())
+                continue
             functions.append(self.parse_function())
         self.expect("end")
-        return TaskDef(name=name, base_name=base_name, vars=vars_, functions=functions)
+        return TaskDef(name=name, base_name=base_name, vars=vars_, consts=consts, functions=functions)
+
+    def parse_const(self) -> ConstDef:
+        self.expect("const")
+        name = self.expect("IDENT").value
+        self.expect("=")
+        return ConstDef(name=name, value=self.parse_expr())
 
     def parse_function(self) -> FunctionDef:
         self.expect("function")

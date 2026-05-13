@@ -57,10 +57,11 @@ Supported pieces of the language:
 
 - imports from `<source dir>/<name>.lua` and `modules/<name>.lua`
 - task vars: `var bool`
+- class-level constants: `const EventId = 11`
 - locals: `local dt: float = 0.3`
 - functions with typed params and return type
 - `if`, `while`, `return`, `continue`
-- expressions: names, numbers, strings, booleans, unary `not` / `-`, arithmetic, comparisons, calls
+- expressions: names, numbers, strings, booleans, unary `not` / `-`, arithmetic, comparisons, calls, qualified consts like `std.EventId`
 - `super.method(...)`
 - intrinsic `index(vectorExpr, numericLiteral)`
 
