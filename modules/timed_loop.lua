@@ -1,5 +1,5 @@
 task TimedLoop do
-  var bool m_bStop
+  local m_bStop: bool
 
   function init(fWorkTime: float) -> void
     local fStartTime: float

@@ -31,11 +31,13 @@ class ModuleDef:
 class TaskVar:
     type_name: str
     name: str
+    init: Optional["Expr"]
 
 
 @dataclass
 class ConstDef:
     name: str
+    type_name: str
     value: "Expr"
 
 

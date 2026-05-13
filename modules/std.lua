@@ -1,5 +1,5 @@
 module std do
-  const c_PlayerTirednessChangeEvent = 11
+  local const c_PlayerTirednessChangeEvent: int = 11
 
   function absf(value: float) -> float
     if value < 0 then

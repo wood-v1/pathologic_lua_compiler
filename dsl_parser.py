@@ -81,6 +81,16 @@ KEYWORDS = {
     "while",
 }
 
+SUPPORTED_TYPE_NAMES = {
+    "void",
+    "bool",
+    "int",
+    "float",
+    "string",
+    "object",
+    "Vector",
+}
+
 
 class Tokenizer:
     def __init__(self, source: str):
@@ -195,6 +205,35 @@ class Parser:
         self.pos += 1
         return tok
 
+    def ensure_unique_name(
+        self,
+        seen: dict[str, tuple[str, Token]],
+        name_tok: Token,
+        kind: str,
+        scope_kind: str,
+        scope_name: str,
+    ) -> None:
+        existing = seen.get(name_tok.value)
+        if existing is None:
+            seen[name_tok.value] = (kind, name_tok)
+            return
+
+        existing_kind, existing_tok = existing
+        raise SyntaxError(
+            f"Duplicate {kind} '{name_tok.value}' in {scope_kind} '{scope_name}' at "
+            f"{name_tok.line}:{name_tok.col}; already declared as {existing_kind} at "
+            f"{existing_tok.line}:{existing_tok.col}"
+        )
+
+    def expect_type_name(self) -> str:
+        tok = self.expect("IDENT")
+        if tok.value not in SUPPORTED_TYPE_NAMES:
+            supported = ", ".join(sorted(SUPPORTED_TYPE_NAMES))
+            raise SyntaxError(
+                f"Unknown type '{tok.value}' at {tok.line}:{tok.col}; supported types: {supported}"
+            )
+        return tok.value
+
     def parse(self) -> Program:
         imports: list[str] = []
         while self.at("import"):
@@ -219,10 +258,22 @@ class Parser:
         self.expect("do")
         consts: list[ConstDef] = []
         functions: list[FunctionDef] = []
+        const_names: dict[str, tuple[str, Token]] = {}
+        function_names: dict[str, tuple[str, Token]] = {}
         while not self.at("end", "EOF"):
-            if self.at("const"):
+            if self.at("local") and self._peek_kind(1) == "const":
+                const_name_tok = self.tokens[self.pos + 2]
+                self.ensure_unique_name(const_names, const_name_tok, "const", "module", name)
                 consts.append(self.parse_const())
                 continue
+            if self.at("const"):
+                tok = self.cur()
+                raise SyntaxError(
+                    f"Unexpected token const at {tok.line}:{tok.col}: "
+                    "use 'local const name: Type = expr'"
+                )
+            function_name_tok = self.tokens[self.pos + 1]
+            self.ensure_unique_name(function_names, function_name_tok, "function", "module", name)
             functions.append(self.parse_function())
         self.expect("end")
         return ModuleDef(name=name, consts=consts, functions=functions)
@@ -238,23 +289,52 @@ class Parser:
         vars_: list[TaskVar] = []
         consts: list[ConstDef] = []
         functions: list[FunctionDef] = []
+        binding_names: dict[str, tuple[str, Token]] = {}
+        function_names: dict[str, tuple[str, Token]] = {}
         while not self.at("end", "EOF"):
-            if self.at("var"):
-                self.advance()
-                vars_.append(TaskVar(self.expect("IDENT").value, self.expect("IDENT").value))
-                continue
-            if self.at("const"):
+            if self.at("local") and self._peek_kind(1) == "const":
+                const_name_tok = self.tokens[self.pos + 2]
+                self.ensure_unique_name(binding_names, const_name_tok, "const", keyword, name)
                 consts.append(self.parse_const())
                 continue
+            if self.at("local"):
+                self.advance()
+                var_name_tok = self.expect("IDENT")
+                self.expect(":")
+                type_name = self.expect_type_name()
+                self.ensure_unique_name(binding_names, var_name_tok, "local", keyword, name)
+                init = None
+                if self.at("="):
+                    self.advance()
+                    init = self.parse_expr()
+                vars_.append(TaskVar(type_name, var_name_tok.value, init))
+                continue
+            if self.at("var"):
+                tok = self.cur()
+                raise SyntaxError(
+                    f"Unexpected token var at {tok.line}:{tok.col}: "
+                    "task-level declarations now use 'local name: Type = expr'"
+                )
+            if self.at("const"):
+                tok = self.cur()
+                raise SyntaxError(
+                    f"Unexpected token const at {tok.line}:{tok.col}: "
+                    "use 'local const name: Type = expr'"
+                )
+            function_name_tok = self.tokens[self.pos + 1]
+            self.ensure_unique_name(function_names, function_name_tok, "function", keyword, name)
             functions.append(self.parse_function())
         self.expect("end")
         return TaskDef(name=name, base_name=base_name, vars=vars_, consts=consts, functions=functions)
 
     def parse_const(self) -> ConstDef:
+        self.expect("local")
         self.expect("const")
         name = self.expect("IDENT").value
+        self.expect(":")
+        type_name = self.expect_type_name()
         self.expect("=")
-        return ConstDef(name=name, value=self.parse_expr())
+        return ConstDef(name=name, type_name=type_name, value=self.parse_expr())
 
     def parse_function(self) -> FunctionDef:
         self.expect("function")
@@ -265,7 +345,7 @@ class Parser:
             while True:
                 param_name = self.expect("IDENT").value
                 self.expect(":")
-                param_type = self.expect("IDENT").value
+                param_type = self.expect_type_name()
                 params.append(Param(param_name, param_type))
                 if not self.at(","):
                     break
@@ -274,7 +354,7 @@ class Parser:
         return_type = "void"
         if self.at("->"):
             self.advance()
-            return_type = self.expect("IDENT").value
+            return_type = self.expect_type_name()
         body = self.parse_block({"end"})
         self.expect("end")
         return FunctionDef(name=name, params=params, return_type=return_type, body=body)
@@ -287,15 +367,27 @@ class Parser:
 
     def parse_stmt(self) -> Stmt:
         if self.at("local"):
+            if self._peek_kind(1) == "const":
+                tok = self.tokens[self.pos + 1]
+                raise SyntaxError(
+                    f"Unexpected token const at {tok.line}:{tok.col}: "
+                    "const declarations are supported only at task/module scope"
+                )
             self.advance()
             name = self.expect("IDENT").value
             self.expect(":")
-            type_name = self.expect("IDENT").value
+            type_name = self.expect_type_name()
             init = None
             if self.at("="):
                 self.advance()
                 init = self.parse_expr()
             return LocalDecl(name=name, type_name=type_name, init=init)
+        if self.at("var"):
+            tok = self.cur()
+            raise SyntaxError(
+                f"Unexpected token var at {tok.line}:{tok.col}: "
+                "inside functions use 'local name: Type = expr'"
+            )
         if self.at("if"):
             self.advance()
             cond = self.parse_expr()
@@ -331,6 +423,10 @@ class Parser:
 
     def parse_expr(self) -> Expr:
         return self.parse_compare()
+
+    def _peek_kind(self, off: int = 0) -> str:
+        idx = min(self.pos + off, len(self.tokens) - 1)
+        return self.tokens[idx].kind
 
     def parse_compare(self) -> Expr:
         expr = self.parse_add()

@@ -38,7 +38,7 @@ import "std"
 import "timed_loop"
 
 maintask TEffect extends TimedLoop do
-  var float timer
+  local timer: float
 
   function init() -> void
     super.init(12)
@@ -56,8 +56,8 @@ Dynamic tiredness property change in timed loop at `examples/ppmm_stats_effect.l
 Supported pieces of the language:
 
 - imports from `<source dir>/<name>.lua` and `modules/<name>.lua`
-- task vars: `var bool`
-- class-level constants: `const EventId = 11`
+- task vars: `local flag: bool` or `local timer: float = 0.3`
+- task/module constants: `local const EventId: int = 11`
 - locals: `local dt: float = 0.3`
 - functions with typed params and return type
 - `if`, `while`, `return`, `continue`

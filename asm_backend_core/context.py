@@ -37,13 +37,17 @@ class FunctionCompileContext:
         self.call_mode = call_mode
         self.temp_depth = 0
         self.locals = self._collect_locals(symbol.body)
-        self.local_map = {name: VarLocation("local", index, type_name) for index, (name, type_name) in enumerate(self.locals)}
+        self.local_decl_locations = {
+            decl_id: VarLocation("local", index, type_name)
+            for index, (decl_id, _, type_name) in enumerate(self.locals)
+        }
         self.param_map = {name: VarLocation("param", index, type_name) for index, (name, type_name) in enumerate(symbol.params)}
         self.task_var_map = {
             name: VarLocation("task", index, type_name)
             for index, (name, type_name) in enumerate(owner.task_vars)
         }
         self.scope_const_map = self._build_scope_const_map()
+        self.local_scope_stack: list[dict[str, VarLocation]] = [{}]
         self.loop_continue_labels: list[str] = []
 
         if call_mode == "event":
@@ -64,7 +68,7 @@ class FunctionCompileContext:
     def compile(self) -> None:
         self.asm.mark(self.symbol.label)
         if self.locals:
-            local_types = ", ".join(type_name for _, type_name in self.locals)
+            local_types = ", ".join(type_name for _, _, type_name in self.locals)
             self.asm.emit(f"PushEmpty({local_types})")
 
         for stmt in self.symbol.body:
@@ -78,14 +82,15 @@ class FunctionCompileContext:
 
     def compile_stmt(self, stmt: Stmt) -> None:
         if isinstance(stmt, LocalDecl):
+            location = self.local_decl_locations[id(stmt)]
             if stmt.init is not None:
-                self.compile_assign_to_location(self.resolve_name(stmt.name), stmt.init)
+                self.compile_assign_to_location(location, stmt.init)
+            self.bind_local(stmt.name, location)
             return
 
         if isinstance(stmt, Assign):
-            if not isinstance(stmt.target, Name):
-                raise ValueError(f"Unsupported assignment target: {stmt.target!r}")
-            self.compile_assign_to_location(self.resolve_name(stmt.target.value), stmt.value)
+            location = self.resolve_assignment_target(stmt.target)
+            self.compile_assign_to_location(location, stmt.value)
             return
 
         if isinstance(stmt, ExprStmt):
@@ -98,13 +103,17 @@ class FunctionCompileContext:
             self.compile_expr(stmt.cond)
             self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{else_label}}}; Pop(1)")
             self.temp_depth -= 1
+            self.push_local_scope()
             for inner in stmt.then_body:
                 self.compile_stmt(inner)
+            self.pop_local_scope()
             if stmt.else_body:
                 self.asm.emit(f"GOTO {{{end_label}}}")
             self.asm.mark(else_label)
+            self.push_local_scope()
             for inner in stmt.else_body:
                 self.compile_stmt(inner)
+            self.pop_local_scope()
             if stmt.else_body:
                 self.asm.mark(end_label)
             return
@@ -118,8 +127,10 @@ class FunctionCompileContext:
             self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{end_label}}}; Pop(1)")
             self.temp_depth -= 1
             self.loop_continue_labels.append(continue_label)
+            self.push_local_scope()
             for inner in stmt.body:
                 self.compile_stmt(inner)
+            self.pop_local_scope()
             self.loop_continue_labels.pop()
             self.asm.mark(continue_label)
             self.asm.emit(f"GOTO {{{loop_label}}}")
@@ -445,8 +456,9 @@ class FunctionCompileContext:
         return None
 
     def try_resolve_name(self, name: str) -> Optional[VarLocation]:
-        if name in self.local_map:
-            return self.local_map[name]
+        for scope in reversed(self.local_scope_stack):
+            if name in scope:
+                return scope[name]
         if name in self.param_map:
             return self.param_map[name]
         if name in self.task_var_map:
@@ -458,6 +470,25 @@ class FunctionCompileContext:
         if location is not None:
             return location
         raise ValueError(f"Unknown variable '{name}' in function {self.symbol.name}")
+
+    def resolve_assignment_target(self, target: Expr) -> VarLocation:
+        if isinstance(target, Name):
+            location = self.try_resolve_name(target.value)
+            if location is not None:
+                return location
+            if self.try_resolve_const_expr(target) is not None:
+                raise ValueError(f"Cannot assign to const '{target.value}' in function {self.symbol.name}")
+            raise ValueError(f"Unknown variable '{target.value}' in function {self.symbol.name}")
+
+        if isinstance(target, Attribute):
+            if self.try_resolve_const_expr(target) is not None:
+                if isinstance(target.base, Name):
+                    const_name = f"{target.base.value}.{target.name}"
+                else:
+                    const_name = target.name
+                raise ValueError(f"Cannot assign to const '{const_name}' in function {self.symbol.name}")
+
+        raise ValueError(f"Unsupported assignment target: {target!r}")
 
     def try_resolve_const_expr(self, expr: Expr) -> Optional[ConstValue]:
         if isinstance(expr, Name):
@@ -599,17 +630,13 @@ class FunctionCompileContext:
             return target.return_type
         raise ValueError(f"Unable to infer expression type for {expr!r}")
 
-    def _collect_locals(self, body: list[Stmt]) -> list[tuple[str, str]]:
-        out: list[tuple[str, str]] = []
-        seen: set[str] = set()
+    def _collect_locals(self, body: list[Stmt]) -> list[tuple[int, str, str]]:
+        out: list[tuple[int, str, str]] = []
 
         def walk(stmts: list[Stmt]) -> None:
             for stmt in stmts:
                 if isinstance(stmt, LocalDecl):
-                    if stmt.name in seen:
-                        continue
-                    seen.add(stmt.name)
-                    out.append((stmt.name, self.owner._canonical_type_name(stmt.type_name)))
+                    out.append((id(stmt), stmt.name, self.owner._canonical_type_name(stmt.type_name)))
                     continue
                 if isinstance(stmt, IfStmt):
                     walk(stmt.then_body)
@@ -620,6 +647,15 @@ class FunctionCompileContext:
 
         walk(body)
         return out
+
+    def bind_local(self, name: str, location: VarLocation) -> None:
+        self.local_scope_stack[-1][name] = location
+
+    def push_local_scope(self) -> None:
+        self.local_scope_stack.append({})
+
+    def pop_local_scope(self) -> None:
+        self.local_scope_stack.pop()
 
     def _var_number_from_ref(self, ref_text: str) -> int:
         match = re.match(r"Stack\[-(\d+)\]$", ref_text)

@@ -2,7 +2,7 @@ import "std"
 import "timed_loop"
 
 maintask TEffect extends TimedLoop do
-  var float timer
+  local timer: float
 
   function init() -> void
     super.init(12)

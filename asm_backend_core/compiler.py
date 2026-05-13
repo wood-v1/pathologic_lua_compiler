@@ -6,6 +6,7 @@ from typing import Callable
 from .builder import AsmBuilder
 from .constants import EVENT_METHODS, TYPE_ALIASES
 from .dsl_runtime import (
+    Assign,
     Attribute,
     BinaryOp,
     BoolLit,
@@ -94,11 +95,28 @@ class ScriptCompiler:
 
     def _build_task_vars(self) -> list[tuple[str, str]]:
         vars_: list[tuple[str, str]] = []
+        seen_names: dict[str, str] = {}
         for var in self.base_task.vars:
+            existing_owner = seen_names.get(var.name)
+            if existing_owner is not None:
+                raise ValueError(f"Duplicate task var '{var.name}' declared in {existing_owner} and {self.base_task.name}")
+            seen_names[var.name] = self.base_task.name
             vars_.append((var.name, self._canonical_type_name(var.type_name)))
         for var in self.main_task.vars:
+            existing_owner = seen_names.get(var.name)
+            if existing_owner is not None:
+                raise ValueError(f"Duplicate task var '{var.name}' declared in {existing_owner} and {self.main_task.name}")
+            seen_names[var.name] = self.main_task.name
             vars_.append((var.name, self._canonical_type_name(var.type_name)))
         return vars_
+
+    def _build_task_var_initializers(self) -> list[Assign]:
+        initializers: list[Assign] = []
+        for var in [*self.base_task.vars, *self.main_task.vars]:
+            if var.init is None:
+                continue
+            initializers.append(Assign(target=Name(var.name), value=var.init))
+        return initializers
 
     def _build_module_function_map(self) -> dict[str, FunctionDef]:
         out: dict[str, FunctionDef] = {}
@@ -137,7 +155,8 @@ class ScriptCompiler:
         resolving.add(module_name)
         consts: dict[str, ConstValue] = {}
         for const in module.consts:
-            consts[const.name] = self._eval_const_expr(const.value, consts, resolving)
+            value = self._eval_const_expr(const.value, consts, resolving)
+            consts[const.name] = self._coerce_declared_const_value(const.name, const.type_name, value)
         resolving.remove(module_name)
         cache[module_name] = consts
         return consts
@@ -162,10 +181,21 @@ class ScriptCompiler:
         if task.base_name is not None:
             consts.update(self._resolve_task_consts(task.base_name, cache, resolving))
         for const in task.consts:
-            consts[const.name] = self._eval_const_expr(const.value, consts, resolving)
+            value = self._eval_const_expr(const.value, consts, resolving)
+            consts[const.name] = self._coerce_declared_const_value(const.name, const.type_name, value)
         resolving.remove(task_name)
         cache[task_name] = consts
         return consts
+
+    def _coerce_declared_const_value(self, const_name: str, declared_type: str, value: ConstValue) -> ConstValue:
+        canonical_type = self._canonical_type_name(declared_type)
+        if value.type_name == canonical_type:
+            return value
+        if canonical_type == "float" and value.type_name == "int":
+            return ConstValue("float", float(value.value))
+        raise ValueError(
+            f"Const '{const_name}' is declared as {canonical_type}, but its value has type {value.type_name}"
+        )
 
     def _eval_const_expr(self, expr: Expr, local_scope: dict[str, ConstValue], resolving: set[str]) -> ConstValue:
         if isinstance(expr, Name):
@@ -258,6 +288,17 @@ class ScriptCompiler:
         fn_map = {fn.name: fn for fn in self.base_task.functions}
         for fn in self.main_task.functions:
             fn_map[fn.name] = fn
+        task_var_initializers = self._build_task_var_initializers()
+        if task_var_initializers:
+            init_fn = fn_map.get("init")
+            if init_fn is None:
+                raise ValueError("Maintask with initialized task vars must define init()")
+            fn_map["init"] = FunctionDef(
+                name=init_fn.name,
+                params=init_fn.params,
+                return_type=init_fn.return_type,
+                body=[*task_var_initializers, *init_fn.body],
+            )
         return TaskDef(
             name=self.main_task.name,
             base_name=self.base_task.name,

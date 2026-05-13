@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import sys
 from typing import Optional
 
 try:
@@ -49,13 +50,17 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    input_path = Path(args.input).resolve()
-    out_dir = Path(args.output_dir).resolve() if args.output_dir else input_path.parent / "out"
-    source = input_path.read_text(encoding="utf-8")
+    try:
+        input_path = Path(args.input).resolve()
+        out_dir = Path(args.output_dir).resolve() if args.output_dir else input_path.parent / "out"
+        source = input_path.read_text(encoding="utf-8")
 
-    pathologic_re_root = discover_pathologic_re_root(args.pathologic_re)
-    assembler_api = load_assembler_api(pathologic_re_root)
-    asm_path, bin_path = compile_lua_source(source, input_path, out_dir, assembler_api)
+        pathologic_re_root = discover_pathologic_re_root(args.pathologic_re)
+        assembler_api = load_assembler_api(pathologic_re_root)
+        asm_path, bin_path = compile_lua_source(source, input_path, out_dir, assembler_api)
+    except (FileNotFoundError, ImportError, SyntaxError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     print(f"Using pathologic_re: {pathologic_re_root}")
     print(f"ASM: {asm_path}")
