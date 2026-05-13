@@ -79,6 +79,9 @@ Types currently used by the compiler:
 
 ## Native Functions
 
+Native calls are validated against the registry in
+`asm_backend_core/native_api.py`.
+
 Statement-form native calls are supported:
 
 ```lua
@@ -99,4 +102,3 @@ data.add(amount)
 - The backend still works more reliably when a complex expression is first assigned to a local variable and then passed to the call.
 - Event binding is hardcoded by method name; currently only `OnTrigger(...)` maps to event `26`.
 - Assignment works only for simple names, not arbitrary member targets.
-- Locals are effectively function-scoped; real block scoping and shadowing are not modeled.

@@ -23,6 +23,7 @@ from .dsl_runtime import (
     WhileStmt,
 )
 from .models import CallTarget, ConstValue, VarLocation
+from .native_api import format_native_function_arities, get_native_function_arities
 
 if TYPE_CHECKING:
     from .compiler import ScriptCompiler
@@ -301,6 +302,12 @@ class FunctionCompileContext:
             return "float"
 
         if target.kind == "native":
+            supported_arities = get_native_function_arities(target.name)
+            if supported_arities is None:
+                raise ValueError(f"Unknown native function '{target.name}'")
+            if len(args) not in supported_arities:
+                expected = format_native_function_arities(supported_arities)
+                raise ValueError(f"native.{target.name} expects {expected} args, got {len(args)}")
             if expect_result:
                 raise ValueError(f"Native call {target.name} is not supported as an expression yet")
             arg_refs: list[str] = []
