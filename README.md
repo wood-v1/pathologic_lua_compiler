@@ -61,12 +61,11 @@ Supported pieces of the language:
 - locals: `local dt: float = 0.3`
 - functions with typed params and return type
 - `if`, `while`, `return`, `continue`
+- `enable OnEventName` and `disable OnEventName`
 - expressions: names, numbers, strings, booleans, unary `not` / `-`, arithmetic, comparisons, calls, qualified consts like `std.EventId`
 - `super.method(...)`
 - `run TaskName(...)` to switch the active reusable task and call its `init(...)`
 - intrinsic `index(vectorExpr, numericLiteral)`
-
-`continue` is a DSL extension for convenience and is not part of standard Lua.
 
 Types currently used by the compiler:
 
@@ -106,5 +105,5 @@ Reusable task examples live in:
 
 - The compiler supports only one `maintask` per file.
 - The backend still works more reliably when a complex expression is first assigned to a local variable and then passed to the call.
-- Event binding is hardcoded by method name; currently only `OnTrigger(...)` maps to event `26`.
+- Event binding is hardcoded by method name using the local event map from `asm_backend_core/constants.py`.
 - Assignment works only for simple names, not arbitrary member targets.

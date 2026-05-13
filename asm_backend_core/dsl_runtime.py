@@ -7,6 +7,8 @@ try:
         BinaryOp,
         BoolLit,
         Call,
+        ContinueStmt,
+        EventToggleStmt,
         Expr,
         ExprStmt,
         FunctionDef,
@@ -22,7 +24,6 @@ try:
         TaskDef,
         UnaryOp,
         WhileStmt,
-        ContinueStmt,
     )
     from ..dsl_imports import gather_imported_modules, gather_imported_tasks
 except ImportError:
@@ -32,6 +33,8 @@ except ImportError:
         BinaryOp,
         BoolLit,
         Call,
+        ContinueStmt,
+        EventToggleStmt,
         Expr,
         ExprStmt,
         FunctionDef,
@@ -47,7 +50,6 @@ except ImportError:
         TaskDef,
         UnaryOp,
         WhileStmt,
-        ContinueStmt,
     )
     from dsl_imports import gather_imported_modules, gather_imported_tasks
 
@@ -58,6 +60,7 @@ __all__ = [
     "BoolLit",
     "Call",
     "ContinueStmt",
+    "EventToggleStmt",
     "Expr",
     "ExprStmt",
     "FunctionDef",

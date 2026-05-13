@@ -10,6 +10,7 @@ from .dsl_runtime import (
     BoolLit,
     Call,
     ContinueStmt,
+    EventToggleStmt,
     Expr,
     ExprStmt,
     IfStmt,
@@ -151,6 +152,11 @@ class FunctionCompileContext:
 
         if isinstance(stmt, ContinueStmt):
             self.compile_continue()
+            return
+
+        if isinstance(stmt, EventToggleStmt):
+            instr = "EventEnable" if stmt.enabled else "EventDisable"
+            self.asm.emit(f"{instr}({stmt.event_id})")
             return
 
         raise ValueError(f"Unsupported statement: {stmt!r}")

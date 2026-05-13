@@ -105,6 +105,13 @@ class ContinueStmt(Stmt):
 
 
 @dataclass
+class EventToggleStmt(Stmt):
+    enabled: bool
+    event_name: str
+    event_id: int
+
+
+@dataclass
 class ExprStmt(Stmt):
     expr: "Expr"
 

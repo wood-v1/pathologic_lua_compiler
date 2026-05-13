@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 try:
+    from .asm_backend_core.constants import EVENT_METHODS
+except ImportError:
+    from asm_backend_core.constants import EVENT_METHODS
+
+try:
     from .dsl_ast import (
         Assign,
         Attribute,
@@ -9,6 +14,7 @@ try:
         Call,
         ConstDef,
         ContinueStmt,
+        EventToggleStmt,
         Expr,
         ExprStmt,
         FunctionDef,
@@ -38,6 +44,7 @@ except ImportError:
         Call,
         ConstDef,
         ContinueStmt,
+        EventToggleStmt,
         Expr,
         ExprStmt,
         FunctionDef,
@@ -70,6 +77,8 @@ KEYWORDS = {
     "function",
     "continue",
     "const",
+    "disable",
+    "enable",
     "if",
     "import",
     "local",
@@ -417,6 +426,8 @@ class Parser:
         if self.at("continue"):
             self.advance()
             return ContinueStmt()
+        if self.at("enable", "disable"):
+            return self.parse_event_toggle_stmt()
 
         expr = self.parse_expr()
         if self.at("="):
@@ -426,6 +437,22 @@ class Parser:
 
     def parse_expr(self) -> Expr:
         return self.parse_compare()
+
+    def parse_event_toggle_stmt(self) -> EventToggleStmt:
+        enabled = self.at("enable")
+        self.advance()
+        event_tok = self.expect("IDENT")
+        event_id = EVENT_METHODS.get(event_tok.value)
+        if event_id is None:
+            if event_tok.value.startswith("event_") and event_tok.value[6:].isdigit():
+                event_id = int(event_tok.value[6:])
+            else:
+                known = ", ".join(sorted(EVENT_METHODS))
+                raise SyntaxError(
+                    f"Unknown event '{event_tok.value}' at {event_tok.line}:{event_tok.col}; "
+                    f"known events: {known}"
+                )
+        return EventToggleStmt(enabled=enabled, event_name=event_tok.value, event_id=event_id)
 
     def _peek_kind(self, off: int = 0) -> str:
         idx = min(self.pos + off, len(self.tokens) - 1)
