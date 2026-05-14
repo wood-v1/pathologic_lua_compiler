@@ -65,6 +65,7 @@ Supported pieces of the language:
 - expressions: names, numbers, strings, booleans, unary `not` / `-`, arithmetic, comparisons, calls, qualified consts like `std.EventId`
 - `super.method(...)`
 - `run TaskName(...)` to switch the active reusable task and call its `init(...)`
+- legacy `.sc/.sci` call sugar: `@Func(...)` and `obj->Method(...)`
 - intrinsic `index(vectorExpr, numericLiteral)`
 
 Types currently used by the compiler:

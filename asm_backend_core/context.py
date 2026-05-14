@@ -76,6 +76,8 @@ class FunctionCompileContext:
 
     def compile(self) -> None:
         self.asm.mark(self.symbol.label)
+        if self.call_mode == "event" and self.symbol.params and not self.locals:
+            self.asm.emit("PushEmpty()")
         if self.locals:
             local_types = ", ".join(type_name for _, _, type_name in self.locals)
             self.asm.emit(f"PushEmpty({local_types})")
@@ -345,26 +347,57 @@ class FunctionCompileContext:
             return "void"
 
         if target.kind == "object":
+            if expect_result and target.name == "FuncExist":
+                if target.object_expr is None:
+                    raise ValueError("Missing object expression")
+                if len(args) != 2:
+                    raise ValueError("Object method FuncExist expects 2 args")
+                arg_specs, push_count = self.compile_positional_arg_specs(args)
+                obj_direct = self.try_direct_ref(target.object_expr)
+                if obj_direct is None:
+                    raise ValueError("Object method FuncExist currently requires a named object variable")
+                obj_ref = obj_direct[0]
+                arg_refs = self.resolve_positional_arg_refs(arg_specs, push_count)
+                self.asm.emit(f"Pop({push_count}); Push(IsFuncExist({obj_ref}, {arg_refs[0]}, {arg_refs[1]}))")
+                self.temp_depth += 1 - push_count
+                return "bool"
             if expect_result:
                 raise ValueError(f"Object call {target.name} is not supported as an expression yet")
             if target.object_expr is None:
                 raise ValueError("Missing object expression")
-            obj_ref, _, obj_cleanup = self.compile_argument_ref(target.object_expr)
-            if not obj_ref.startswith("Stack["):
+            obj_location = self.try_direct_location(target.object_expr)
+            push_count = 0
+            object_push_order: Optional[int] = None
+            if obj_location is not None:
+                if obj_location.kind == "task":
+                    obj_var = obj_location.index
+                    is_task_object = True
+                else:
+                    obj_var = None
+                    is_task_object = False
+            else:
+                self.compile_expr(target.object_expr)
+                push_count += 1
+                object_push_order = push_count
+                obj_var = None
+                is_task_object = False
+            arg_specs, arg_push_count = self.compile_positional_arg_specs(args, start_push_order=push_count)
+            push_count = arg_push_count
+            arg_refs = self.resolve_positional_arg_refs(arg_specs, push_count)
+            if obj_location is not None and not is_task_object:
+                obj_ref = self.ref_for_location(obj_location)
+                obj_var = self._var_number_from_ref(obj_ref)
+            elif object_push_order is not None:
+                obj_var = push_count - object_push_order + 1
+            if obj_var is None:
                 raise ValueError("Object method calls currently require stack-addressable objects")
-            arg_refs: list[str] = []
-            cleanup = obj_cleanup
-            for arg in args:
-                arg_ref, _, arg_cleanup = self.compile_argument_ref(arg)
-                arg_refs.append(arg_ref)
-                cleanup += arg_cleanup
             self.owner._intern_string("A", target.name)
-            obj_var = self._var_number_from_ref(obj_ref)
-            self.asm.emit(f"@@ {target.name}({', '.join(arg_refs)}); Obj={obj_var}")
+            obj_op = "@@@" if is_task_object else "@@"
+            self.asm.emit(f"{obj_op} {target.name}({', '.join(arg_refs)}); Obj={obj_var}")
             self.asm.emit("Pop(0)")
-            if cleanup:
-                self.asm.emit(f"Pop({cleanup})")
-                self.temp_depth -= cleanup
+            if push_count:
+                self.asm.emit(f"Pop({push_count})")
+                self.temp_depth -= push_count
             return "void"
 
         return self.emit_internal_call(target, args, expect_result)
@@ -439,6 +472,40 @@ class FunctionCompileContext:
             return direct[0], direct[1], 0
         expr_type = self.compile_expr(expr)
         return "Stack[-1]", expr_type, 1
+
+    def compile_positional_arg_specs(
+        self,
+        args: list[Expr],
+        start_push_order: int = 0,
+    ) -> tuple[list[tuple[str, Optional[Expr], int]], int]:
+        specs: list[tuple[str, Optional[Expr], int]] = []
+        push_order = start_push_order
+        for arg in args:
+            if self.try_direct_location(arg) is not None:
+                specs.append(("direct", arg, 0))
+                continue
+            self.compile_expr(arg)
+            push_order += 1
+            specs.append(("pushed", None, push_order))
+        return specs, push_order
+
+    def resolve_positional_arg_refs(
+        self,
+        specs: list[tuple[str, Optional[Expr], int]],
+        total_push_count: int,
+    ) -> list[str]:
+        refs: list[str] = []
+        for kind, expr, push_order in specs:
+            if kind == "direct":
+                if expr is None:
+                    raise ValueError("Missing direct argument expression")
+                direct = self.try_direct_ref(expr)
+                if direct is None:
+                    raise ValueError("Direct argument reference became unavailable")
+                refs.append(direct[0])
+                continue
+            refs.append(f"Stack[-{total_push_count - push_order + 1}]")
+        return refs
 
     def try_direct_ref(self, expr: Expr) -> Optional[tuple[str, str]]:
         location = self.try_direct_location(expr)

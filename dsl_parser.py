@@ -141,7 +141,7 @@ class Tokenizer:
     def tokenize(self) -> list[Token]:
         tokens: list[Token] = []
         two_char = {"==", ">=", "<=", "->"}
-        one_char = set("()=:+-*/,.<>")
+        one_char = set("()=:+-*/,.<>@")
 
         while True:
             self._skip_ws()
@@ -488,6 +488,10 @@ class Parser:
                 self.advance()
                 expr = Attribute(expr, self.expect("IDENT").value)
                 continue
+            if self.at("->"):
+                self.advance()
+                expr = Attribute(expr, self.expect("IDENT").value)
+                continue
             if self.at("("):
                 self.advance()
                 args: list[Expr] = []
@@ -520,6 +524,19 @@ class Parser:
         if self.at("IDENT"):
             self.advance()
             return Name(tok.value)
+        if self.at("@"):
+            self.advance()
+            native_name = self.expect("IDENT").value
+            self.expect("(")
+            args: list[Expr] = []
+            if not self.at(")"):
+                while True:
+                    args.append(self.parse_expr())
+                    if not self.at(","):
+                        break
+                    self.advance()
+            self.expect(")")
+            return Call(Attribute(Name("native"), native_name), args)
         if self.at("run"):
             self.advance()
             task_name = self.expect("IDENT").value
