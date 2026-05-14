@@ -12,7 +12,7 @@ The compiler needs a local checkout of the original `pathologic_re` repository:
 ```powershell
 python .\compiler.py .\examples\ppmm_stats_effect.lua `
   -o .\out `
-  --pathologic-re C:\Modding\Pathologic\pathologic_re
+  --pathologic-re <path-to-pathologic_re>
 ```
 
 Instead of `--pathologic-re`, you can set `PATHOLOGIC_RE_ROOT`.
@@ -62,11 +62,14 @@ Supported pieces of the language:
 - functions with typed params and return type
 - `if`, `while`, `return`, `continue`
 - `enable OnEventName` and `disable OnEventName`
-- expressions: names, numbers, strings, booleans, unary `not` / `-`, arithmetic, comparisons, calls, qualified consts like `std.EventId`
+- expressions: names, numbers, strings, booleans, `null`, unary `not` / `!` / `-`, arithmetic, comparisons, `&&`, `||`, calls, qualified consts like `std.EventId`
 - `super.method(...)`
 - `run TaskName(...)` to switch the active reusable task and call its `init(...)`
 - legacy `.sc/.sci` call sugar: `@Func(...)` and `obj->Method(...)`
 - intrinsic `index(vectorExpr, numericLiteral)`
+- lexical local shadowing, including task-level const shadowing inside functions
+
+`null` is intended for `object` values only. Uninitialized `object` locals behave like `null`, and `&&` / `||` use short-circuit evaluation, so guard patterns like `obj != null && obj->FuncExist("GetPosition", 1)` are supported.
 
 Types currently used by the compiler:
 
@@ -101,6 +104,15 @@ Reusable task examples live in:
 
 - `examples/task_echo_main.lua`
 - `examples/task_echo_worker.lua`
+
+Additional compatibility and expression examples:
+
+- `examples/shadowing.lua`
+- `examples/event_control.lua`
+- `examples/func_exist_player.lua`
+- `examples/logical_ops.lua`
+- `examples/null_checks.lua`
+- `examples/arithmetic_ops.lua`
 
 ## Incomplete
 

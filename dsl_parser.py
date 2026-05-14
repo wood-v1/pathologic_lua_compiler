@@ -22,6 +22,7 @@ try:
         LocalDecl,
         ModuleDef,
         Name,
+        NullLit,
         Number,
         Param,
         Program,
@@ -52,6 +53,7 @@ except ImportError:
         LocalDecl,
         ModuleDef,
         Name,
+        NullLit,
         Number,
         Param,
         Program,
@@ -85,6 +87,7 @@ KEYWORDS = {
     "maintask",
     "module",
     "not",
+    "null",
     "return",
     "run",
     "then",
@@ -140,8 +143,8 @@ class Tokenizer:
 
     def tokenize(self) -> list[Token]:
         tokens: list[Token] = []
-        two_char = {"==", ">=", "<=", "->"}
-        one_char = set("()=:+-*/,.<>@")
+        two_char = {"==", "!=", ">=", "<=", "->", "&&", "||"}
+        one_char = set("()=:+-*/,.<>@!")
 
         while True:
             self._skip_ws()
@@ -436,7 +439,19 @@ class Parser:
         return ExprStmt(expr=expr)
 
     def parse_expr(self) -> Expr:
-        return self.parse_compare()
+        return self.parse_or()
+
+    def parse_or(self) -> Expr:
+        expr = self.parse_and()
+        while self.at("||"):
+            expr = BinaryOp(self.advance().kind, expr, self.parse_and())
+        return expr
+
+    def parse_and(self) -> Expr:
+        expr = self.parse_compare()
+        while self.at("&&"):
+            expr = BinaryOp(self.advance().kind, expr, self.parse_compare())
+        return expr
 
     def parse_event_toggle_stmt(self) -> EventToggleStmt:
         enabled = self.at("enable")
@@ -460,7 +475,7 @@ class Parser:
 
     def parse_compare(self) -> Expr:
         expr = self.parse_add()
-        while self.at("==", ">=", "<=", ">", "<"):
+        while self.at("==", "!=", ">=", "<=", ">", "<"):
             expr = BinaryOp(self.advance().kind, expr, self.parse_add())
         return expr
 
@@ -477,7 +492,7 @@ class Parser:
         return expr
 
     def parse_unary(self) -> Expr:
-        if self.at("not", "-"):
+        if self.at("not", "!", "-"):
             return UnaryOp(self.advance().kind, self.parse_unary())
         return self.parse_postfix()
 
@@ -521,6 +536,9 @@ class Parser:
         if self.at("false"):
             self.advance()
             return BoolLit(False)
+        if self.at("null"):
+            self.advance()
+            return NullLit()
         if self.at("IDENT"):
             self.advance()
             return Name(tok.value)

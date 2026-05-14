@@ -141,6 +141,11 @@ class BoolLit(Expr):
 
 
 @dataclass
+class NullLit(Expr):
+    pass
+
+
+@dataclass
 class UnaryOp(Expr):
     op: str
     operand: Expr

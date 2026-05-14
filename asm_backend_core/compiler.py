@@ -20,6 +20,7 @@ from .dsl_runtime import (
     IfStmt,
     LocalDecl,
     Name,
+    NullLit,
     Number,
     Program,
     ReturnStmt,
@@ -344,13 +345,16 @@ class ScriptCompiler:
         if isinstance(expr, BoolLit):
             return ConstValue("bool", expr.value)
 
+        if isinstance(expr, NullLit):
+            return ConstValue("object", None)
+
         if isinstance(expr, UnaryOp):
             operand = self._eval_const_expr(expr.operand, local_scope, resolving)
             if expr.op == "-":
                 if operand.type_name not in {"int", "float"}:
                     raise ValueError("Unary '-' is supported only for numeric const values")
                 return ConstValue(operand.type_name, -operand.value)
-            if expr.op == "not":
+            if expr.op in {"not", "!"}:
                 return ConstValue("bool", not bool(operand.value))
             raise ValueError(f"Unsupported unary const operator: {expr.op}")
 
@@ -372,9 +376,11 @@ class ScriptCompiler:
                 if type_name == "int":
                     value = int(value)
                 return ConstValue(type_name, value)
-            if expr.op in {"==", ">", "<", ">=", "<="}:
+            if expr.op in {"==", "!=", ">", "<", ">=", "<="}:
                 if expr.op == "==":
                     value = left.value == right.value
+                elif expr.op == "!=":
+                    value = left.value != right.value
                 elif expr.op == ">":
                     value = left.value > right.value
                 elif expr.op == "<":

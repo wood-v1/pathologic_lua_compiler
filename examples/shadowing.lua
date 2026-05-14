@@ -1,4 +1,4 @@
-maintask HelloWorld do
+maintask Shadowing do
 
   local const someconst: int = 11
 

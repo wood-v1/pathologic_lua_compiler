@@ -16,6 +16,7 @@ from .dsl_runtime import (
     IfStmt,
     LocalDecl,
     Name,
+    NullLit,
     Number,
     ReturnStmt,
     RunCall,
@@ -59,6 +60,8 @@ class FunctionCompileContext:
         self.method_symbols = method_symbols or {}
         self.super_symbols = super_symbols or {}
         self.local_scope_stack: list[dict[str, VarLocation]] = [{}]
+        self.local_scope_declared_locations: list[set[VarLocation]] = [set()]
+        self.definitely_null_locals: set[VarLocation] = set()
         self.loop_continue_labels: list[str] = []
 
         if call_mode == "event":
@@ -95,8 +98,9 @@ class FunctionCompileContext:
         if isinstance(stmt, LocalDecl):
             location = self.local_decl_locations[id(stmt)]
             if stmt.init is not None:
-                self.compile_assign_to_location(location, stmt.init)
+                self.compile_assign_to_location(location, stmt.init, context=f"assignment to '{stmt.name}'")
             self.bind_local(stmt.name, location)
+            self._update_definitely_null_state_for_declaration(location, stmt.init)
             return
 
         if isinstance(stmt, Assign):
@@ -170,6 +174,10 @@ class FunctionCompileContext:
 
         if not self.has_return_slot:
             raise ValueError(f"Function {self.symbol.name} cannot return a value")
+        if self.symbol.return_type != "object" and self.expr_is_definitely_null(stmt.value):
+            raise ValueError(
+                f"Function {self.symbol.name} cannot return null from a {self.symbol.return_type} function"
+            )
 
         return_ref = self.ref_for_frame_index(0, 1)
         self.compile_expr(stmt.value)
@@ -183,22 +191,29 @@ class FunctionCompileContext:
             raise ValueError(f"continue used outside of a loop in function {self.symbol.name}")
         self.asm.emit(f"GOTO {{{self.loop_continue_labels[-1]}}}")
 
-    def compile_assign_to_location(self, location: VarLocation, expr: Expr) -> None:
+    def compile_assign_to_location(self, location: VarLocation, expr: Expr, context: Optional[str] = None) -> None:
+        if context is None:
+            context = f"assignment to '{self.describe_location(location)}'"
+        self.ensure_null_assignment_allowed(location.type_name, expr, context=context)
         if self.try_emit_direct_assignment(location, expr):
+            self._update_definitely_null_state_after_assignment(location, expr)
             return
         target_ref = self.ref_for_location_with_extra(location, 1)
         self.compile_expr(expr)
         self.emit_move(target_ref, "Stack[-1]")
         self.asm.emit("Pop(1)")
         self.temp_depth -= 1
+        self._update_definitely_null_state_after_assignment(location, expr)
 
     def compile_call_stmt(self, expr: Expr) -> None:
         if isinstance(expr, Call):
             target = self.resolve_call_target(expr.callee)
             self.emit_call(target, expr.args, expect_result=False)
+            self.forget_definitely_null_from_args(expr.args)
             return
         if isinstance(expr, RunCall):
             self.emit_run_call(expr, expect_result=False)
+            self.forget_definitely_null_from_args(expr.args)
             return
         raise ValueError("Only call expressions may be used as standalone statements")
 
@@ -233,6 +248,11 @@ class FunctionCompileContext:
             self.temp_depth += 1
             return "bool"
 
+        if isinstance(expr, NullLit):
+            self.asm.emit("PushEmpty(object)")
+            self.temp_depth += 1
+            return "object"
+
         if isinstance(expr, Attribute):
             const_value = self.try_resolve_const_expr(expr)
             if const_value is not None:
@@ -241,17 +261,45 @@ class FunctionCompileContext:
             raise ValueError(f"Unsupported attribute expression: {expr!r}")
 
         if isinstance(expr, UnaryOp):
-            self.compile_expr(expr.operand)
-            top_ref = "Stack[-1]"
+            if expr.op == "-" and self.expr_contains_null(expr.operand):
+                raise ValueError(f"Cannot apply unary '-' to null in function {self.symbol.name}")
             if expr.op == "-":
+                self.compile_expr(expr.operand)
+                top_ref = "Stack[-1]"
                 self.asm.emit(f"{top_ref} = -{top_ref}; Pop(0);")
                 return self.infer_expr_type(expr)
-            if expr.op == "not":
-                self.asm.emit(f"{top_ref} = !{top_ref}; Pop(0);")
+            if expr.op in {"not", "!"}:
+                self.compile_expr(expr.operand)
+                self.asm.emit("Pop(1); Push((bool) Stack[-1] == 0)")
                 return "bool"
             raise ValueError(f"Unsupported unary operator: {expr.op}")
 
         if isinstance(expr, BinaryOp):
+            if expr.op in {"&&", "||"}:
+                return self.compile_logical_expr(expr)
+            if expr.op in {"==", "!="} and (self.expr_is_definitely_null(expr.left) or self.expr_is_definitely_null(expr.right)):
+                if isinstance(expr.left, NullLit) and not isinstance(expr.right, NullLit):
+                    non_null_side = expr.right
+                elif isinstance(expr.right, NullLit) and not isinstance(expr.left, NullLit):
+                    non_null_side = expr.left
+                elif self.expr_is_definitely_null(expr.left) and not self.expr_is_definitely_null(expr.right):
+                    non_null_side = expr.right
+                else:
+                    non_null_side = expr.left
+                if self.infer_expr_type(non_null_side) != "object":
+                    raise ValueError(
+                        f"Cannot compare null with non-object type '{self.infer_expr_type(non_null_side)}' in function {self.symbol.name}"
+                    )
+                self.compile_expr(non_null_side)
+                if expr.op == "==":
+                    self.asm.emit("Pop(1); PushNull((bool) Stack[-1] == 0)")
+                else:
+                    self.asm.emit("Pop(1); Push((bool) Stack[-1] != 0)")
+                return "bool"
+            if expr.op in {"+", "-", "*", "/"} and (self.expr_contains_null(expr.left) or self.expr_contains_null(expr.right)):
+                raise ValueError(f"Cannot use arithmetic operator '{expr.op}' with null in function {self.symbol.name}")
+            if expr.op in {">", "<", ">=", "<="} and (self.expr_contains_null(expr.left) or self.expr_contains_null(expr.right)):
+                raise ValueError(f"Cannot compare null with operator '{expr.op}' in function {self.symbol.name}")
             left_location = self.try_direct_location(expr.left)
             right_location = self.try_direct_location(expr.right)
             arithmetic_ops = {
@@ -262,6 +310,7 @@ class FunctionCompileContext:
             }
             compare_ops = {
                 "==": "==",
+                "!=": "!=",
                 ">": ">",
                 "<": "<",
                 ">=": ">=",
@@ -304,7 +353,9 @@ class FunctionCompileContext:
 
         if isinstance(expr, Call):
             target = self.resolve_call_target(expr.callee)
-            return self.emit_call(target, expr.args, expect_result=True)
+            result_type = self.emit_call(target, expr.args, expect_result=True)
+            self.forget_definitely_null_from_args(expr.args)
+            return result_type
 
         raise ValueError(f"Unsupported expression: {expr!r}")
 
@@ -347,6 +398,8 @@ class FunctionCompileContext:
             return "void"
 
         if target.kind == "object":
+            if target.object_expr is not None and self.expr_is_definitely_null(target.object_expr):
+                raise ValueError(f"NPE: attempted to call method '{target.name}' on null object in function {self.symbol.name}")
             if expect_result and target.name == "FuncExist":
                 if target.object_expr is None:
                     raise ValueError("Missing object expression")
@@ -436,6 +489,7 @@ class FunctionCompileContext:
             target_offset = len(target.params) - arg_index
             target_ref = f"Stack[-{target_offset}]"
             target_type = target.params[arg_index][1]
+            self.ensure_null_assignment_allowed(target_type, arg_expr, context=f"argument {arg_index + 1} of {target.name}")
             direct_literal = self.try_render_inline_value(arg_expr, preferred_type=target_type)
             if direct_literal is not None:
                 self.asm.emit(f"{target_ref} = {direct_literal}")
@@ -526,13 +580,13 @@ class FunctionCompileContext:
             self.asm.emit(f"{target_ref} = {inline_value}")
             return True
 
-        if isinstance(expr, BinaryOp) and expr.op in {"+", "-", "*", "/", "==", ">", "<", ">=", "<="}:
+        if isinstance(expr, BinaryOp) and expr.op in {"+", "-", "*", "/", "==", "!=", ">", "<", ">=", "<="}:
             left_location = self.try_direct_location(expr.left)
             right_location = self.try_direct_location(expr.right)
             if left_location is not None and right_location is not None:
                 left_ref = self.ref_for_location(left_location)
                 right_ref = self.ref_for_location(right_location)
-                if expr.op in {"==", ">", "<", ">=", "<="}:
+                if expr.op in {"==", "!=", ">", "<", ">=", "<="}:
                     self.asm.emit(f"{target_ref} = (bool) {left_ref} {expr.op} {right_ref}; Pop(0);")
                 else:
                     self.asm.emit(f"{target_ref} = {left_ref} {expr.op} {right_ref}; Pop(0);")
@@ -555,6 +609,8 @@ class FunctionCompileContext:
             return f'"{expr.value}"'
         if isinstance(expr, BoolLit):
             return f"(bool) {1 if expr.value else 0}"
+        if isinstance(expr, NullLit):
+            return "(int) 0"
         return None
 
     def try_resolve_name(self, name: str) -> Optional[VarLocation]:
@@ -605,6 +661,10 @@ class FunctionCompileContext:
         return None
 
     def push_const_value(self, const_value: ConstValue) -> None:
+        if const_value.type_name == "object" and const_value.value is None:
+            self.asm.emit("PushEmpty(object)")
+            self.temp_depth += 1
+            return
         inline_value = self.render_const_inline(const_value, preferred_type=const_value.type_name)
         if inline_value is None:
             raise ValueError(f"Unable to render const value {const_value!r}")
@@ -623,6 +683,8 @@ class FunctionCompileContext:
             if preferred_type == "float":
                 return f"(float) {const_value.value}"
             return f"(int) {const_value.value}"
+        if const_value.type_name == "object" and const_value.value is None:
+            return "(int) 0"
         return None
 
     def ref_for_location(self, location: VarLocation) -> str:
@@ -716,17 +778,19 @@ class FunctionCompileContext:
                 return const_value.type_name
             raise ValueError(f"Unable to infer expression type for {expr!r}")
         if isinstance(expr, UnaryOp):
-            if expr.op == "not":
+            if expr.op in {"not", "!"}:
                 return "bool"
             return self.infer_expr_type(expr.operand)
         if isinstance(expr, BinaryOp):
-            if expr.op in {"==", ">", "<", ">=", "<="}:
+            if expr.op in {"&&", "||", "==", "!=", ">", "<", ">=", "<="}:
                 return "bool"
             left_type = self.infer_expr_type(expr.left)
             right_type = self.infer_expr_type(expr.right)
             if "float" in (left_type, right_type):
                 return "float"
             return left_type
+        if isinstance(expr, NullLit):
+            return "object"
         if isinstance(expr, Call):
             target = self.resolve_call_target(expr.callee)
             return target.return_type
@@ -734,6 +798,43 @@ class FunctionCompileContext:
             _, target = self.owner.build_run_call_target(expr.task_name)
             return target.return_type
         raise ValueError(f"Unable to infer expression type for {expr!r}")
+
+    def compile_logical_expr(self, expr: BinaryOp) -> str:
+        end_label = self.owner._new_label("logic_end")
+
+        if expr.op == "&&":
+            self.asm.emit("PushEmpty(bool)")
+            self.temp_depth += 1
+            self.asm.emit("Stack[-1] = (bool) 0")
+            self.compile_expr(expr.left)
+            self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{end_label}}}; Pop(1)")
+            self.temp_depth -= 1
+            self._with_non_null_refinement(expr.left, expr.op, lambda: self.compile_expr(expr.right))
+            self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{end_label}}}; Pop(1)")
+            self.temp_depth -= 1
+            self.asm.emit("Stack[-1] = (bool) 1")
+            self.asm.mark(end_label)
+            return "bool"
+
+        if expr.op == "||":
+            eval_right_label = self.owner._new_label("logic_eval_right")
+            self.asm.emit("PushEmpty(bool)")
+            self.temp_depth += 1
+            self.asm.emit("Stack[-1] = (bool) 0")
+            self.compile_expr(expr.left)
+            self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{eval_right_label}}}; Pop(1)")
+            self.temp_depth -= 1
+            self.asm.emit("Stack[-1] = (bool) 1")
+            self.asm.emit(f"GOTO {{{end_label}}}")
+            self.asm.mark(eval_right_label)
+            self._with_non_null_refinement(expr.left, expr.op, lambda: self.compile_expr(expr.right))
+            self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{end_label}}}; Pop(1)")
+            self.temp_depth -= 1
+            self.asm.emit("Stack[-1] = (bool) 1")
+            self.asm.mark(end_label)
+            return "bool"
+
+        raise ValueError(f"Unsupported logical operator: {expr.op}")
 
     def _collect_locals(self, body: list[Stmt]) -> list[tuple[int, str, str]]:
         out: list[tuple[int, str, str]] = []
@@ -755,11 +856,15 @@ class FunctionCompileContext:
 
     def bind_local(self, name: str, location: VarLocation) -> None:
         self.local_scope_stack[-1][name] = location
+        self.local_scope_declared_locations[-1].add(location)
 
     def push_local_scope(self) -> None:
         self.local_scope_stack.append({})
+        self.local_scope_declared_locations.append(set())
 
     def pop_local_scope(self) -> None:
+        for location in self.local_scope_declared_locations.pop():
+            self.definitely_null_locals.discard(location)
         self.local_scope_stack.pop()
 
     def _var_number_from_ref(self, ref_text: str) -> int:
@@ -767,3 +872,109 @@ class FunctionCompileContext:
         if not match:
             raise ValueError(f"Expected a stack reference, got {ref_text}")
         return int(match.group(1))
+
+    def expr_is_definitely_null(self, expr: Expr) -> bool:
+        if isinstance(expr, NullLit):
+            return True
+        if isinstance(expr, Name):
+            location = self.try_resolve_name(expr.value)
+            if location is not None and location.kind == "local":
+                return location in self.definitely_null_locals
+            const_value = self.try_resolve_const_expr(expr)
+            return const_value is not None and const_value.type_name == "object" and const_value.value is None
+        if isinstance(expr, Attribute):
+            const_value = self.try_resolve_const_expr(expr)
+            return const_value is not None and const_value.type_name == "object" and const_value.value is None
+        return False
+
+    def expr_contains_null(self, expr: Expr) -> bool:
+        if self.expr_is_definitely_null(expr):
+            return True
+        if isinstance(expr, UnaryOp):
+            return self.expr_contains_null(expr.operand)
+        if isinstance(expr, BinaryOp):
+            return self.expr_contains_null(expr.left) or self.expr_contains_null(expr.right)
+        if isinstance(expr, Call):
+            return self.expr_contains_null(expr.callee) or any(self.expr_contains_null(arg) for arg in expr.args)
+        if isinstance(expr, RunCall):
+            return any(self.expr_contains_null(arg) for arg in expr.args)
+        if isinstance(expr, Attribute):
+            return self.expr_contains_null(expr.base)
+        return False
+
+    def ensure_null_assignment_allowed(self, target_type: str, expr: Expr, context: str) -> None:
+        if target_type != "object" and self.expr_is_definitely_null(expr):
+            raise ValueError(f"Cannot assign null to {target_type} in {context} of function {self.symbol.name}")
+
+    def _update_definitely_null_state_for_declaration(self, location: VarLocation, init: Optional[Expr]) -> None:
+        if location.type_name != "object":
+            self.definitely_null_locals.discard(location)
+            return
+        if init is None or self.expr_is_definitely_null(init):
+            self.definitely_null_locals.add(location)
+            return
+        self.definitely_null_locals.discard(location)
+
+    def _update_definitely_null_state_after_assignment(self, location: VarLocation, expr: Expr) -> None:
+        if location.kind != "local" or location.type_name != "object":
+            return
+        if self.expr_is_definitely_null(expr):
+            self.definitely_null_locals.add(location)
+            return
+        self.definitely_null_locals.discard(location)
+
+    def describe_location(self, location: VarLocation) -> str:
+        if location.kind == "local":
+            for scope in reversed(self.local_scope_stack):
+                for name, scope_location in scope.items():
+                    if scope_location == location:
+                        return name
+        if location.kind == "param":
+            for name, param_location in self.param_map.items():
+                if param_location == location:
+                    return name
+        if location.kind == "task":
+            for name, task_location in self.task_var_map.items():
+                if task_location == location:
+                    return name
+        return f"{location.kind}[{location.index}]"
+
+    def forget_definitely_null_from_args(self, args: list[Expr]) -> None:
+        for arg in args:
+            location = self.try_direct_location(arg)
+            if location is None or location.kind != "local" or location.type_name != "object":
+                continue
+            self.definitely_null_locals.discard(location)
+
+    def _with_non_null_refinement(self, left_expr: Expr, logical_op: str, compile_right: callable) -> None:
+        refined_location = self._non_null_refinement_location(left_expr, logical_op)
+        if refined_location is None:
+            compile_right()
+            return
+        was_definitely_null = refined_location in self.definitely_null_locals
+        self.definitely_null_locals.discard(refined_location)
+        try:
+            compile_right()
+        finally:
+            if was_definitely_null:
+                self.definitely_null_locals.add(refined_location)
+
+    def _non_null_refinement_location(self, left_expr: Expr, logical_op: str) -> Optional[VarLocation]:
+        if not isinstance(left_expr, BinaryOp):
+            return None
+
+        expected_compare = "!=" if logical_op == "&&" else "=="
+        if left_expr.op != expected_compare:
+            return None
+
+        if isinstance(left_expr.left, Name) and self.expr_is_definitely_null(left_expr.right):
+            location = self.try_resolve_name(left_expr.left.value)
+            if location is not None and location.kind == "local" and location.type_name == "object":
+                return location
+
+        if isinstance(left_expr.right, Name) and self.expr_is_definitely_null(left_expr.left):
+            location = self.try_resolve_name(left_expr.right.value)
+            if location is not None and location.kind == "local" and location.type_name == "object":
+                return location
+
+        return None
