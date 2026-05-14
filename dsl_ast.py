@@ -155,6 +155,13 @@ class NullLit(Expr):
 
 
 @dataclass
+class VectorLit(Expr):
+    x: float
+    y: float
+    z: float
+
+
+@dataclass
 class UnaryOp(Expr):
     op: str
     operand: Expr

@@ -24,6 +24,7 @@ from .dsl_runtime import (
     Stmt,
     StringLit,
     UnaryOp,
+    VectorLit,
     WhileStmt,
 )
 from .models import CallTarget, ConstValue, VarLocation
@@ -99,12 +100,21 @@ class FunctionCompileContext:
         if isinstance(stmt, LocalDecl):
             location = self.local_decl_locations[id(stmt)]
             if stmt.init is not None:
-                self.compile_assign_to_location(location, stmt.init, context=f"assignment to '{stmt.name}'")
+                self.compile_assign_to_location(
+                    location,
+                    stmt.init,
+                    context=f"assignment to '{stmt.name}'",
+                    is_initialization=True,
+                )
             self.bind_local(stmt.name, location)
             self._update_definitely_null_state_for_declaration(location, stmt.init)
             return
 
         if isinstance(stmt, Assign):
+            component_target = self.try_resolve_vector_component_target(stmt.target)
+            if component_target is not None:
+                self.compile_assign_to_vector_component(*component_target, stmt.value)
+                return
             location = self.resolve_assignment_target(stmt.target)
             self.compile_assign_to_location(location, stmt.value)
             return
@@ -218,37 +228,47 @@ class FunctionCompileContext:
         body_label = self.owner._new_label("for_body")
         continue_label = self.owner._new_label("for_continue")
         end_label = self.owner._new_label("for_end")
+        constant_step_value = self.try_eval_numeric_const_expr(stmt.step if stmt.step is not None else default_step)
 
-        zero_literal = "(float) 0" if loop_type == "float" else "(int) 0"
         self.push_local_scope()
         self.bind_local(stmt.var_name, loop_location)
 
         self.asm.mark(loop_label)
-        self.asm.emit(f"Push({zero_literal})")
-        self.temp_depth += 1
-        step_compare_ref = self.ref_for_location(step_location)
-        self.asm.emit(f"Pop(1); Push((bool) {step_compare_ref} >= Stack[-1])")
-        self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{negative_step_label}}}; Pop(1)")
-        self.temp_depth -= 1
-
         limit_ref = self.ref_for_location(limit_location)
-        self.asm.emit(f"Push({limit_ref})")
-        self.temp_depth += 1
-        loop_compare_ref = self.ref_for_location(loop_location)
-        self.asm.emit(f"Pop(1); Push((bool) {loop_compare_ref} <= Stack[-1])")
-        self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{end_label}}}; Pop(1)")
-        self.temp_depth -= 1
-        self.asm.emit(f"GOTO {{{body_label}}}")
+        if constant_step_value is not None:
+            loop_compare_ref = self.ref_for_location_with_extra(loop_location, 1)
+            self.asm.emit(f"Push({limit_ref})")
+            self.temp_depth += 1
+            compare_op = "<=" if constant_step_value >= 0 else ">="
+            self.asm.emit(f"Pop(1); Push((bool) {loop_compare_ref} {compare_op} Stack[-1])")
+            self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{end_label}}}; Pop(1)")
+            self.temp_depth -= 1
+            self.asm.emit(f"GOTO {{{body_label}}}")
+        else:
+            zero_literal = "(float) 0" if loop_type == "float" else "(int) 0"
+            self.asm.emit(f"Push({zero_literal})")
+            self.temp_depth += 1
+            step_compare_ref = self.ref_for_location(step_location)
+            self.asm.emit(f"Pop(1); Push((bool) {step_compare_ref} >= Stack[-1])")
+            self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{negative_step_label}}}; Pop(1)")
+            self.temp_depth -= 1
 
-        self.asm.mark(negative_step_label)
-        limit_ref = self.ref_for_location(limit_location)
-        self.asm.emit(f"Push({limit_ref})")
-        self.temp_depth += 1
-        loop_compare_ref = self.ref_for_location(loop_location)
-        self.asm.emit(f"Pop(1); Push((bool) {loop_compare_ref} >= Stack[-1])")
-        self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{end_label}}}; Pop(1)")
-        self.temp_depth -= 1
-        self.asm.emit(f"GOTO {{{body_label}}}")
+            self.asm.emit(f"Push({limit_ref})")
+            self.temp_depth += 1
+            loop_compare_ref = self.ref_for_location(loop_location)
+            self.asm.emit(f"Pop(1); Push((bool) {loop_compare_ref} <= Stack[-1])")
+            self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{end_label}}}; Pop(1)")
+            self.temp_depth -= 1
+            self.asm.emit(f"GOTO {{{body_label}}}")
+
+            self.asm.mark(negative_step_label)
+            self.asm.emit(f"Push({limit_ref})")
+            self.temp_depth += 1
+            loop_compare_ref = self.ref_for_location(loop_location)
+            self.asm.emit(f"Pop(1); Push((bool) {loop_compare_ref} >= Stack[-1])")
+            self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{end_label}}}; Pop(1)")
+            self.temp_depth -= 1
+            self.asm.emit(f"GOTO {{{body_label}}}")
 
         self.loop_continue_labels.append(continue_label)
         self.asm.mark(body_label)
@@ -265,11 +285,20 @@ class FunctionCompileContext:
         self.asm.mark(end_label)
         self.pop_local_scope()
 
-    def compile_assign_to_location(self, location: VarLocation, expr: Expr, context: Optional[str] = None) -> None:
+    def compile_assign_to_location(
+        self,
+        location: VarLocation,
+        expr: Expr,
+        context: Optional[str] = None,
+        is_initialization: bool = False,
+    ) -> None:
         if context is None:
             context = f"assignment to '{self.describe_location(location)}'"
         self.ensure_null_assignment_allowed(location.type_name, expr, context=context)
         if self.try_emit_direct_assignment(location, expr):
+            self._update_definitely_null_state_after_assignment(location, expr)
+            return
+        if is_initialization and self.try_emit_materialized_init_assignment(location, expr):
             self._update_definitely_null_state_after_assignment(location, expr)
             return
         target_ref = self.ref_for_location_with_extra(location, 1)
@@ -278,6 +307,52 @@ class FunctionCompileContext:
         self.asm.emit("Pop(1)")
         self.temp_depth -= 1
         self._update_definitely_null_state_after_assignment(location, expr)
+
+    def try_emit_materialized_init_assignment(self, location: VarLocation, expr: Expr) -> bool:
+        expr_type = self.infer_expr_type(expr)
+        if location.type_name == "float":
+            component_target = self.try_resolve_vector_component_target(expr)
+            if component_target is None or expr_type != "float":
+                return False
+            self.asm.emit(f"{self.ref_for_location(location)} = (float) 0")
+            self.compile_expr(expr)
+            target_ref = self.ref_for_location(location)
+            self.asm.emit(f"{target_ref} = {target_ref} + Stack[-1]; Pop(1);")
+            self.temp_depth -= 1
+            return True
+
+        if location.type_name == "cvector" and expr_type == "cvector" and not isinstance(expr, VectorLit):
+            self.asm.emit(f"{self.ref_for_location(location)} = CVector(0, 0, 0)")
+            self.compile_expr(expr)
+            target_ref = self.ref_for_location(location)
+            self.asm.emit(f"{target_ref} = {target_ref} + Stack[-1]; Pop(1);")
+            self.temp_depth -= 1
+            return True
+
+        return False
+
+    def compile_assign_to_vector_component(self, location: VarLocation, component_index: int, expr: Expr) -> None:
+        expr_type = self.infer_expr_type(expr)
+        if expr_type not in {"int", "float"}:
+            raise ValueError(
+                f"Vector component assignment expects a numeric value, got {expr_type} in function {self.symbol.name}"
+            )
+        if expr_type == "int":
+            inline_float = self.try_render_inline_value(expr, preferred_type="float")
+            if inline_float is not None:
+                self.asm.emit(f"Push({inline_float})")
+                self.temp_depth += 1
+                self.asm.emit(f"CvectorIndex({self.ref_for_location(location)}, {component_index}) = Stack[-1];")
+                self.temp_depth -= 1
+                return
+        self.compile_expr(expr)
+        if expr_type == "int":
+            self.asm.emit("Push((float) 1.0)")
+            self.temp_depth += 1
+            self.asm.emit("Stack[-2] = Stack[-2] * Stack[-1]; Pop(1);")
+            self.temp_depth -= 1
+        self.asm.emit(f"CvectorIndex({self.ref_for_location(location)}, {component_index}) = Stack[-1];")
+        self.temp_depth -= 1
 
     def compile_call_stmt(self, expr: Expr) -> None:
         if isinstance(expr, Call):
@@ -327,17 +402,36 @@ class FunctionCompileContext:
             self.temp_depth += 1
             return "object"
 
+        if isinstance(expr, VectorLit):
+            self.asm.emit(f"Push(CVector({self._format_vector_component(expr.x)}, {self._format_vector_component(expr.y)}, {self._format_vector_component(expr.z)}))")
+            self.temp_depth += 1
+            return "cvector"
+
         if isinstance(expr, Attribute):
             const_value = self.try_resolve_const_expr(expr)
             if const_value is not None:
                 self.push_const_value(const_value)
                 return const_value.type_name
+            vector_component = self.try_resolve_vector_component_target(expr)
+            if vector_component is not None:
+                location, component_index = vector_component
+                self.asm.emit(f"Push(CvectorIndex({self.ref_for_location(location)}, {component_index}))")
+                self.temp_depth += 1
+                return "float"
             raise ValueError(f"Unsupported attribute expression: {expr!r}")
 
         if isinstance(expr, UnaryOp):
             if expr.op == "-" and self.expr_contains_null(expr.operand):
                 raise ValueError(f"Cannot apply unary '-' to null in function {self.symbol.name}")
             if expr.op == "-":
+                if isinstance(expr.operand, Number):
+                    text = expr.operand.text
+                    if "." in text:
+                        self.asm.emit(f"Push((float) -{text})")
+                    else:
+                        self.asm.emit(f"Push((int) -{text})")
+                    self.temp_depth += 1
+                    return self.infer_expr_type(expr)
                 self.compile_expr(expr.operand)
                 top_ref = "Stack[-1]"
                 self.asm.emit(f"{top_ref} = -{top_ref}; Pop(0);")
@@ -351,6 +445,8 @@ class FunctionCompileContext:
         if isinstance(expr, BinaryOp):
             if expr.op in {"&&", "||"}:
                 return self.compile_logical_expr(expr)
+            if expr.op == "|":
+                return self.compile_vector_dot_expr(expr)
             if expr.op in {"==", "!="} and (self.expr_is_definitely_null(expr.left) or self.expr_is_definitely_null(expr.right)):
                 if isinstance(expr.left, NullLit) and not isinstance(expr.right, NullLit):
                     non_null_side = expr.right
@@ -413,11 +509,11 @@ class FunctionCompileContext:
             self.compile_expr(expr.left)
             self.compile_expr(expr.right)
             if expr.op in arithmetic_ops:
-                self.asm.emit(f"Pop(1); Push(Stack[-2] {arithmetic_ops[expr.op]} Stack[-1]);")
+                self.asm.emit(f"Pop(2); Push(Stack[-2] {arithmetic_ops[expr.op]} Stack[-1]);")
                 self.temp_depth -= 1
                 return self.infer_expr_type(expr)
             if expr.op in compare_ops:
-                self.asm.emit(f"Pop(1); Push((bool) Stack[-2] {compare_ops[expr.op]} Stack[-1])")
+                self.asm.emit(f"Pop(2); Push((bool) Stack[-2] {compare_ops[expr.op]} Stack[-1])")
                 self.temp_depth -= 1
                 return self.infer_expr_type(expr)
             raise ValueError(f"Unsupported binary operator: {expr.op}")
@@ -654,7 +750,7 @@ class FunctionCompileContext:
             self.asm.emit(f"{target_ref} = {inline_value}")
             return True
 
-        if isinstance(expr, BinaryOp) and expr.op in {"+", "-", "*", "/", "==", "!=", ">", "<", ">=", "<="}:
+        if isinstance(expr, BinaryOp) and expr.op in {"+", "-", "*", "/", "|", "==", "!=", ">", "<", ">=", "<="}:
             left_location = self.try_direct_location(expr.left)
             right_location = self.try_direct_location(expr.right)
             if left_location is not None and right_location is not None:
@@ -678,6 +774,10 @@ class FunctionCompileContext:
             if "." in expr.text:
                 return f"(float) {expr.text}"
             return f"(int) {expr.text}"
+        if isinstance(expr, UnaryOp) and expr.op == "-" and isinstance(expr.operand, Number):
+            if preferred_type == "float" or "." in expr.operand.text:
+                return f"(float) -{expr.operand.text}"
+            return f"(int) -{expr.operand.text}"
         if isinstance(expr, StringLit):
             self.owner._intern_string("W", expr.value)
             return f'"{expr.value}"'
@@ -685,6 +785,8 @@ class FunctionCompileContext:
             return f"(bool) {1 if expr.value else 0}"
         if isinstance(expr, NullLit):
             return "(int) 0"
+        if isinstance(expr, VectorLit):
+            return f"CVector({self._format_vector_component(expr.x)}, {self._format_vector_component(expr.y)}, {self._format_vector_component(expr.z)})"
         return None
 
     def try_resolve_name(self, name: str) -> Optional[VarLocation]:
@@ -713,6 +815,9 @@ class FunctionCompileContext:
             raise ValueError(f"Unknown variable '{target.value}' in function {self.symbol.name}")
 
         if isinstance(target, Attribute):
+            vector_component = self.try_resolve_vector_component_target(target)
+            if vector_component is not None:
+                return vector_component[0]
             if self.try_resolve_const_expr(target) is not None:
                 if isinstance(target.base, Name):
                     const_name = f"{target.base.value}.{target.name}"
@@ -722,16 +827,35 @@ class FunctionCompileContext:
 
         raise ValueError(f"Unsupported assignment target: {target!r}")
 
+    def try_resolve_vector_component_target(self, expr: Expr) -> Optional[tuple[VarLocation, int]]:
+        if not isinstance(expr, Attribute):
+            return None
+        location = self.try_direct_location(expr.base)
+        if location is None:
+            return None
+        if location.type_name != "cvector":
+            return None
+        component_index = self._vector_component_index(expr.name)
+        if component_index is None:
+            return None
+        return location, component_index
+
     def try_resolve_const_expr(self, expr: Expr) -> Optional[ConstValue]:
         if isinstance(expr, Name):
             return self.scope_const_map.get(expr.value)
-        if isinstance(expr, Attribute) and isinstance(expr.base, Name):
-            module_consts = self.owner.module_const_values.get(expr.base.value)
-            if module_consts is not None:
-                return module_consts.get(expr.name)
-            task_consts = self.owner.named_task_const_values.get(expr.base.value)
-            if task_consts is not None:
-                return task_consts.get(expr.name)
+        if isinstance(expr, Attribute):
+            base_const = self.try_resolve_const_expr(expr.base)
+            if base_const is not None:
+                component_index = self._vector_component_index(expr.name)
+                if base_const.type_name == "cvector" and component_index is not None:
+                    return ConstValue("float", base_const.value[component_index])
+            if isinstance(expr.base, Name):
+                module_consts = self.owner.module_const_values.get(expr.base.value)
+                if module_consts is not None:
+                    return module_consts.get(expr.name)
+                task_consts = self.owner.named_task_const_values.get(expr.base.value)
+                if task_consts is not None:
+                    return task_consts.get(expr.name)
         return None
 
     def push_const_value(self, const_value: ConstValue) -> None:
@@ -759,7 +883,24 @@ class FunctionCompileContext:
             return f"(int) {const_value.value}"
         if const_value.type_name == "object" and const_value.value is None:
             return "(int) 0"
+        if const_value.type_name == "cvector":
+            x, y, z = const_value.value
+            return f"CVector({self._format_vector_component(x)}, {self._format_vector_component(y)}, {self._format_vector_component(z)})"
         return None
+
+    def _vector_component_index(self, name: str) -> Optional[int]:
+        if name == "x":
+            return 0
+        if name == "y":
+            return 1
+        if name == "z":
+            return 2
+        return None
+
+    def _format_vector_component(self, value: float) -> str:
+        if float(value).is_integer():
+            return str(int(value))
+        return format(value, ".15g")
 
     def ref_for_location(self, location: VarLocation) -> str:
         return self.ref_for_location_with_extra(location, 0)
@@ -846,20 +987,32 @@ class FunctionCompileContext:
             return "string"
         if isinstance(expr, BoolLit):
             return "bool"
+        if isinstance(expr, VectorLit):
+            return "cvector"
         if isinstance(expr, Attribute):
             const_value = self.try_resolve_const_expr(expr)
             if const_value is not None:
                 return const_value.type_name
+            vector_component = self.try_resolve_vector_component_target(expr)
+            if vector_component is not None:
+                return "float"
             raise ValueError(f"Unable to infer expression type for {expr!r}")
         if isinstance(expr, UnaryOp):
             if expr.op in {"not", "!"}:
                 return "bool"
             return self.infer_expr_type(expr.operand)
         if isinstance(expr, BinaryOp):
+            if expr.op == "|":
+                return "float"
             if expr.op in {"&&", "||", "==", "!=", ">", "<", ">=", "<="}:
                 return "bool"
             left_type = self.infer_expr_type(expr.left)
             right_type = self.infer_expr_type(expr.right)
+            if left_type == "cvector" or right_type == "cvector":
+                if expr.op in {"+", "-"}:
+                    return "cvector"
+                if expr.op in {"*", "/"}:
+                    return "cvector"
             if "float" in (left_type, right_type):
                 return "float"
             return left_type
@@ -872,6 +1025,32 @@ class FunctionCompileContext:
             _, target = self.owner.build_run_call_target(expr.task_name)
             return target.return_type
         raise ValueError(f"Unable to infer expression type for {expr!r}")
+
+    def compile_vector_dot_expr(self, expr: BinaryOp) -> str:
+        left_type = self.infer_expr_type(expr.left)
+        right_type = self.infer_expr_type(expr.right)
+        if left_type != "cvector" or right_type != "cvector":
+            raise ValueError(f"Operator '|' expects Vector operands in function {self.symbol.name}")
+
+        left_location = self.try_direct_location(expr.left)
+        right_location = self.try_direct_location(expr.right)
+        if left_location is not None:
+            left_ref = self.ref_for_location_with_extra(left_location, 1)
+            self.compile_expr(expr.right)
+            self.asm.emit(f"Pop(1); Push({left_ref} | Stack[-1]);")
+            return "float"
+
+        if right_location is not None:
+            right_ref = self.ref_for_location_with_extra(right_location, 1)
+            self.compile_expr(expr.left)
+            self.asm.emit(f"Pop(1); Push(Stack[-1] | {right_ref});")
+            return "float"
+
+        self.compile_expr(expr.left)
+        self.compile_expr(expr.right)
+        self.asm.emit("Pop(2); Push(Stack[-2] | Stack[-1]);")
+        self.temp_depth -= 1
+        return "float"
 
     def compile_logical_expr(self, expr: BinaryOp) -> str:
         end_label = self.owner._new_label("logic_end")
@@ -966,15 +1145,21 @@ class FunctionCompileContext:
             raise ValueError(f"Unknown variable '{expr.value}' in function {self.symbol.name}")
         if isinstance(expr, Number):
             return "float" if "." in expr.text else "int"
+        if isinstance(expr, VectorLit):
+            return "cvector"
         if isinstance(expr, UnaryOp):
             if expr.op in {"not", "!"}:
                 return "bool"
             return self._infer_static_expr_type(expr.operand, visible_types)
         if isinstance(expr, BinaryOp):
+            if expr.op == "|":
+                return "float"
             if expr.op in {"&&", "||", "==", "!=", ">", "<", ">=", "<="}:
                 return "bool"
             left_type = self._infer_static_expr_type(expr.left, visible_types)
             right_type = self._infer_static_expr_type(expr.right, visible_types)
+            if left_type == "cvector" or right_type == "cvector":
+                return "cvector"
             return "float" if "float" in {left_type, right_type} else left_type
         if isinstance(expr, BoolLit):
             return "bool"
@@ -986,6 +1171,9 @@ class FunctionCompileContext:
             const_value = self.try_resolve_const_expr(expr)
             if const_value is not None:
                 return const_value.type_name
+            base_type = self._infer_static_expr_type(expr.base, visible_types)
+            if base_type == "cvector" and self._vector_component_index(expr.name) is not None:
+                return "float"
         if isinstance(expr, Call):
             target = self.resolve_call_target(expr.callee)
             return target.return_type
@@ -999,6 +1187,18 @@ class FunctionCompileContext:
 
     def _for_step_slot_key(self, stmt: ForStmt) -> tuple[str, int]:
         return ("for_step", id(stmt))
+
+    def try_eval_numeric_const_expr(self, expr: Expr) -> Optional[float]:
+        const_value = self.try_resolve_const_expr(expr)
+        if const_value is not None and const_value.type_name in {"int", "float"}:
+            return float(const_value.value)
+        if isinstance(expr, Number):
+            return float(expr.text)
+        if isinstance(expr, UnaryOp) and expr.op == "-":
+            operand_value = self.try_eval_numeric_const_expr(expr.operand)
+            if operand_value is not None:
+                return -operand_value
+        return None
 
     def bind_local(self, name: str, location: VarLocation) -> None:
         self.local_scope_stack[-1][name] = location

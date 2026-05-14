@@ -35,6 +35,7 @@ try:
         TaskVar,
         Token,
         UnaryOp,
+        VectorLit,
         WhileStmt,
     )
 except ImportError:
@@ -67,6 +68,7 @@ except ImportError:
         TaskVar,
         Token,
         UnaryOp,
+        VectorLit,
         WhileStmt,
     )
 
@@ -147,7 +149,7 @@ class Tokenizer:
     def tokenize(self) -> list[Token]:
         tokens: list[Token] = []
         two_char = {"==", "!=", ">=", "<=", "->", "&&", "||"}
-        one_char = set("()=:+-*/,.<>@!")
+        one_char = set("()[]=:+-*/,.<>@!|")
 
         while True:
             self._skip_ws()
@@ -498,8 +500,14 @@ class Parser:
         return expr
 
     def parse_add(self) -> Expr:
-        expr = self.parse_mul()
+        expr = self.parse_dot()
         while self.at("+", "-"):
+            expr = BinaryOp(self.advance().kind, expr, self.parse_dot())
+        return expr
+
+    def parse_dot(self) -> Expr:
+        expr = self.parse_mul()
+        while self.at("|"):
             expr = BinaryOp(self.advance().kind, expr, self.parse_mul())
         return expr
 
@@ -557,6 +565,19 @@ class Parser:
         if self.at("null"):
             self.advance()
             return NullLit()
+        if self.at("["):
+            self.advance()
+            x = self.parse_expr()
+            self.expect(",")
+            y = self.parse_expr()
+            self.expect(",")
+            z = self.parse_expr()
+            self.expect("]")
+            return VectorLit(
+                self._expect_vector_literal_component(x, "x"),
+                self._expect_vector_literal_component(y, "y"),
+                self._expect_vector_literal_component(z, "z"),
+            )
         if self.at("IDENT"):
             self.advance()
             return Name(tok.value)
@@ -592,6 +613,17 @@ class Parser:
             self.expect(")")
             return expr
         raise SyntaxError(f"Unexpected token {tok.kind} at {tok.line}:{tok.col}")
+
+    def _expect_vector_literal_component(self, expr: Expr, component_name: str) -> float:
+        if isinstance(expr, Number):
+            return float(expr.text)
+        if isinstance(expr, UnaryOp) and expr.op == "-" and isinstance(expr.operand, Number):
+            return -float(expr.operand.text)
+        tok = self.cur()
+        raise SyntaxError(
+            f"Vector literal component {component_name} must be a numeric literal; "
+            f"got {expr!r} near {tok.line}:{tok.col}"
+        )
 
 
 def parse_program_text(source: str) -> Program:

@@ -25,6 +25,7 @@ try:
         StringLit,
         TaskDef,
         UnaryOp,
+        VectorLit,
         WhileStmt,
     )
     from ..dsl_imports import gather_imported_modules, gather_imported_tasks
@@ -53,6 +54,7 @@ except ImportError:
         StringLit,
         TaskDef,
         UnaryOp,
+        VectorLit,
         WhileStmt,
     )
     from dsl_imports import gather_imported_modules, gather_imported_tasks
@@ -81,6 +83,7 @@ __all__ = [
     "StringLit",
     "TaskDef",
     "UnaryOp",
+    "VectorLit",
     "WhileStmt",
     "gather_imported_modules",
     "gather_imported_tasks",

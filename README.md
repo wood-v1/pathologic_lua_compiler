@@ -62,7 +62,8 @@ Supported pieces of the language:
 - functions with typed params and return type
 - `if`, `while`, numeric `for`, `return`, `continue`
 - `enable OnEventName` and `disable OnEventName`
-- expressions: names, numbers, strings, booleans, `null`, unary `not` / `!` / `-`, arithmetic, comparisons, `&&`, `||`, calls, qualified consts like `std.EventId`
+- expressions: names, numbers, strings, booleans, `null`, vector literals like `[0, 10, 0]`, unary `not` / `!` / `-`, arithmetic, comparisons, `&&`, `||`, dot product `v1 | v2`, calls, qualified consts like `std.EventId`
+- vector component reads and writes via `.x`, `.y`, `.z`
 - `super.method(...)`
 - `run TaskName(...)` to switch the active reusable task and call its `init(...)`
 - legacy `.sc/.sci` call sugar: `@Func(...)` and `obj->Method(...)`
@@ -114,3 +115,4 @@ Additional compatibility and expression examples:
 - `examples/logical_ops.lua`
 - `examples/null_checks.lua`
 - `examples/arithmetic_ops.lua`
+- `examples/vector_ops.lua`

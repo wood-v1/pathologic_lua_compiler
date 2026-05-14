@@ -30,6 +30,7 @@ from .dsl_runtime import (
     Stmt,
     TaskDef,
     UnaryOp,
+    VectorLit,
     WhileStmt,
     gather_imported_modules,
     gather_imported_tasks,
@@ -318,6 +319,9 @@ class ScriptCompiler:
             raise ValueError(f"Unknown const '{expr.value}'")
 
         if isinstance(expr, Attribute):
+            local_value = self._try_eval_local_const_expr(expr, local_scope)
+            if local_value is not None:
+                return local_value
             if not isinstance(expr.base, Name):
                 raise ValueError("Const access expects a named module or task owner")
             if expr.base.value in self.imported_modules:
@@ -356,11 +360,17 @@ class ScriptCompiler:
         if isinstance(expr, NullLit):
             return ConstValue("object", None)
 
+        if isinstance(expr, VectorLit):
+            return ConstValue("cvector", (expr.x, expr.y, expr.z))
+
         if isinstance(expr, UnaryOp):
             operand = self._eval_const_expr(expr.operand, local_scope, resolving)
             if expr.op == "-":
-                if operand.type_name not in {"int", "float"}:
-                    raise ValueError("Unary '-' is supported only for numeric const values")
+                if operand.type_name not in {"int", "float", "cvector"}:
+                    raise ValueError("Unary '-' is supported only for numeric or vector const values")
+                if operand.type_name == "cvector":
+                    x, y, z = operand.value
+                    return ConstValue("cvector", (-x, -y, -z))
                 return ConstValue(operand.type_name, -operand.value)
             if expr.op in {"not", "!"}:
                 return ConstValue("bool", not bool(operand.value))
@@ -369,7 +379,15 @@ class ScriptCompiler:
         if isinstance(expr, BinaryOp):
             left = self._eval_const_expr(expr.left, local_scope, resolving)
             right = self._eval_const_expr(expr.right, local_scope, resolving)
+            if expr.op == "|":
+                if left.type_name != "cvector" or right.type_name != "cvector":
+                    raise ValueError("Const operator '|' expects vector operands")
+                lx, ly, lz = left.value
+                rx, ry, rz = right.value
+                return ConstValue("float", lx * rx + ly * ry + lz * rz)
             if expr.op in {"+", "-", "*", "/"}:
+                if left.type_name == "cvector" or right.type_name == "cvector":
+                    return self._eval_vector_const_binary(expr.op, left, right)
                 if left.type_name not in {"int", "float"} or right.type_name not in {"int", "float"}:
                     raise ValueError(f"Const operator '{expr.op}' expects numeric operands")
                 if expr.op == "+":
@@ -401,6 +419,53 @@ class ScriptCompiler:
             raise ValueError(f"Unsupported const operator: {expr.op}")
 
         raise ValueError(f"Unsupported const expression: {expr!r}")
+
+    def _try_eval_local_const_expr(self, expr: Expr, local_scope: dict[str, ConstValue]) -> Optional[ConstValue]:
+        if isinstance(expr, Name):
+            return local_scope.get(expr.value)
+        if isinstance(expr, Attribute):
+            base_value = self._try_eval_local_const_expr(expr.base, local_scope)
+            if base_value is None:
+                return None
+            component_index = self._vector_component_index(expr.name)
+            if base_value.type_name == "cvector" and component_index is not None:
+                return ConstValue("float", base_value.value[component_index])
+        return None
+
+    def _eval_vector_const_binary(self, op: str, left: ConstValue, right: ConstValue) -> ConstValue:
+        if op in {"+", "-"}:
+            if left.type_name != "cvector" or right.type_name != "cvector":
+                raise ValueError(f"Const operator '{op}' expects vector operands on both sides")
+            lx, ly, lz = left.value
+            rx, ry, rz = right.value
+            if op == "+":
+                return ConstValue("cvector", (lx + rx, ly + ry, lz + rz))
+            return ConstValue("cvector", (lx - rx, ly - ry, lz - rz))
+
+        if op in {"*", "/"}:
+            if left.type_name == "cvector" and right.type_name in {"int", "float"}:
+                lx, ly, lz = left.value
+                factor = right.value
+                if op == "*":
+                    return ConstValue("cvector", (lx * factor, ly * factor, lz * factor))
+                return ConstValue("cvector", (lx / factor, ly / factor, lz / factor))
+            if left.type_name in {"int", "float"} and right.type_name == "cvector":
+                if op != "*":
+                    raise ValueError("Const operator '/' does not support scalar / vector")
+                rx, ry, rz = right.value
+                factor = left.value
+                return ConstValue("cvector", (factor * rx, factor * ry, factor * rz))
+
+        raise ValueError(f"Const operator '{op}' does not support vector operands")
+
+    def _vector_component_index(self, name: str) -> Optional[int]:
+        if name == "x":
+            return 0
+        if name == "y":
+            return 1
+        if name == "z":
+            return 2
+        return None
 
     def _build_task_runtimes(self) -> tuple[list[tuple[str, str]], list[TaskRuntimeInfo]]:
         task_vars: list[tuple[str, str]] = []
