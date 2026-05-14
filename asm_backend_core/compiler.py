@@ -16,6 +16,7 @@ from .dsl_runtime import (
     ContinueStmt,
     Expr,
     ExprStmt,
+    ForStmt,
     FunctionDef,
     IfStmt,
     LocalDecl,
@@ -192,6 +193,13 @@ class ScriptCompiler:
                 continue
             if isinstance(stmt, ExprStmt):
                 self._collect_run_targets_from_expr(stmt.expr, out)
+                continue
+            if isinstance(stmt, ForStmt):
+                self._collect_run_targets_from_expr(stmt.start, out)
+                self._collect_run_targets_from_expr(stmt.stop, out)
+                if stmt.step is not None:
+                    self._collect_run_targets_from_expr(stmt.step, out)
+                self._collect_run_targets_from_stmts(stmt.body, out)
                 continue
             if isinstance(stmt, IfStmt):
                 self._collect_run_targets_from_expr(stmt.cond, out)

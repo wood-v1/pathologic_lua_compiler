@@ -82,6 +82,15 @@ class Assign(Stmt):
 
 
 @dataclass
+class ForStmt(Stmt):
+    var_name: str
+    start: "Expr"
+    stop: "Expr"
+    step: Optional["Expr"]
+    body: list["Stmt"]
+
+
+@dataclass
 class IfStmt(Stmt):
     cond: "Expr"
     then_body: list[Stmt]

@@ -1,6 +1,6 @@
 # pathologic_lua_compiler
 
-Small experimental compiler for a typed Lua-like DSL that targets Pathologic script `.bin`. The project aims to provide simple and readable code for compiling scripts, making mod development easier.
+Experimental compiler for a typed Lua-like DSL that targets Pathologic script `.bin`. The project aims to provide simple and readable code for compiling scripts, making mod development easier.
 
 Compiled scripts are compatible only with Pathologic Classic HD.
 
@@ -60,7 +60,7 @@ Supported pieces of the language:
 - task/module constants: `local const EventId: int = 11`
 - locals: `local dt: float = 0.3`
 - functions with typed params and return type
-- `if`, `while`, `return`, `continue`
+- `if`, `while`, numeric `for`, `return`, `continue`
 - `enable OnEventName` and `disable OnEventName`
 - expressions: names, numbers, strings, booleans, `null`, unary `not` / `!` / `-`, arithmetic, comparisons, `&&`, `||`, calls, qualified consts like `std.EventId`
 - `super.method(...)`
@@ -107,16 +107,10 @@ Reusable task examples live in:
 
 Additional compatibility and expression examples:
 
+- `examples/for_loops.lua`
 - `examples/shadowing.lua`
 - `examples/event_control.lua`
 - `examples/func_exist_player.lua`
 - `examples/logical_ops.lua`
 - `examples/null_checks.lua`
 - `examples/arithmetic_ops.lua`
-
-## Incomplete
-
-- The compiler supports only one `maintask` per file.
-- The backend still works more reliably when a complex expression is first assigned to a local variable and then passed to the call.
-- Event binding is hardcoded by method name using the local event map from `asm_backend_core/constants.py`.
-- Assignment works only for simple names, not arbitrary member targets.

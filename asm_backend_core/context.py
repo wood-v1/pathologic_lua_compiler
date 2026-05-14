@@ -13,6 +13,7 @@ from .dsl_runtime import (
     EventToggleStmt,
     Expr,
     ExprStmt,
+    ForStmt,
     IfStmt,
     LocalDecl,
     Name,
@@ -49,16 +50,16 @@ class FunctionCompileContext:
         self.symbol = symbol
         self.call_mode = call_mode
         self.temp_depth = 0
-        self.locals = self._collect_locals(symbol.body)
-        self.local_decl_locations = {
-            decl_id: VarLocation("local", index, type_name)
-            for index, (decl_id, _, type_name) in enumerate(self.locals)
-        }
         self.param_map = {name: VarLocation("param", index, type_name) for index, (name, type_name) in enumerate(symbol.params)}
         self.task_var_map = task_var_map or {}
         self.scope_const_map = scope_const_map if scope_const_map is not None else self._build_scope_const_map()
         self.method_symbols = method_symbols or {}
         self.super_symbols = super_symbols or {}
+        self.locals = self._collect_locals(symbol.body)
+        self.local_decl_locations = {
+            decl_key: VarLocation("local", index, type_name)
+            for index, (decl_key, _, type_name) in enumerate(self.locals)
+        }
         self.local_scope_stack: list[dict[str, VarLocation]] = [{}]
         self.local_scope_declared_locations: list[set[VarLocation]] = [set()]
         self.definitely_null_locals: set[VarLocation] = set()
@@ -152,6 +153,10 @@ class FunctionCompileContext:
             self.asm.mark(end_label)
             return
 
+        if isinstance(stmt, ForStmt):
+            self.compile_for_stmt(stmt)
+            return
+
         if isinstance(stmt, ReturnStmt):
             self.compile_return(stmt)
             return
@@ -190,6 +195,75 @@ class FunctionCompileContext:
         if not self.loop_continue_labels:
             raise ValueError(f"continue used outside of a loop in function {self.symbol.name}")
         self.asm.emit(f"GOTO {{{self.loop_continue_labels[-1]}}}")
+
+    def compile_for_stmt(self, stmt: ForStmt) -> None:
+        loop_location = self.local_decl_locations[id(stmt)]
+        limit_location = self.local_decl_locations[self._for_limit_slot_key(stmt)]
+        step_location = self.local_decl_locations[self._for_step_slot_key(stmt)]
+
+        loop_type = loop_location.type_name
+        default_step = Number("1.0") if loop_type == "float" else Number("1")
+
+        self.compile_assign_to_location(loop_location, stmt.start, context=f"for initializer '{stmt.var_name}'")
+        self.compile_assign_to_location(limit_location, stmt.stop, context=f"for limit '{stmt.var_name}'")
+        self.compile_assign_to_location(
+            step_location,
+            stmt.step if stmt.step is not None else default_step,
+            context=f"for step '{stmt.var_name}'",
+        )
+        self._update_definitely_null_state_for_declaration(loop_location, stmt.start)
+
+        loop_label = self.owner._new_label("for_loop")
+        negative_step_label = self.owner._new_label("for_negative_step")
+        body_label = self.owner._new_label("for_body")
+        continue_label = self.owner._new_label("for_continue")
+        end_label = self.owner._new_label("for_end")
+
+        zero_literal = "(float) 0" if loop_type == "float" else "(int) 0"
+        self.push_local_scope()
+        self.bind_local(stmt.var_name, loop_location)
+
+        self.asm.mark(loop_label)
+        self.asm.emit(f"Push({zero_literal})")
+        self.temp_depth += 1
+        step_compare_ref = self.ref_for_location(step_location)
+        self.asm.emit(f"Pop(1); Push((bool) {step_compare_ref} >= Stack[-1])")
+        self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{negative_step_label}}}; Pop(1)")
+        self.temp_depth -= 1
+
+        limit_ref = self.ref_for_location(limit_location)
+        self.asm.emit(f"Push({limit_ref})")
+        self.temp_depth += 1
+        loop_compare_ref = self.ref_for_location(loop_location)
+        self.asm.emit(f"Pop(1); Push((bool) {loop_compare_ref} <= Stack[-1])")
+        self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{end_label}}}; Pop(1)")
+        self.temp_depth -= 1
+        self.asm.emit(f"GOTO {{{body_label}}}")
+
+        self.asm.mark(negative_step_label)
+        limit_ref = self.ref_for_location(limit_location)
+        self.asm.emit(f"Push({limit_ref})")
+        self.temp_depth += 1
+        loop_compare_ref = self.ref_for_location(loop_location)
+        self.asm.emit(f"Pop(1); Push((bool) {loop_compare_ref} >= Stack[-1])")
+        self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{end_label}}}; Pop(1)")
+        self.temp_depth -= 1
+        self.asm.emit(f"GOTO {{{body_label}}}")
+
+        self.loop_continue_labels.append(continue_label)
+        self.asm.mark(body_label)
+        for inner in stmt.body:
+            self.compile_stmt(inner)
+        self.loop_continue_labels.pop()
+
+        self.asm.mark(continue_label)
+        loop_update_ref = self.ref_for_location(loop_location)
+        step_update_ref = self.ref_for_location(step_location)
+        self.asm.emit(f"{loop_update_ref} = {loop_update_ref} + {step_update_ref}; Pop(0);")
+        self.asm.emit(f"GOTO {{{loop_label}}}")
+
+        self.asm.mark(end_label)
+        self.pop_local_scope()
 
     def compile_assign_to_location(self, location: VarLocation, expr: Expr, context: Optional[str] = None) -> None:
         if context is None:
@@ -836,23 +910,95 @@ class FunctionCompileContext:
 
         raise ValueError(f"Unsupported logical operator: {expr.op}")
 
-    def _collect_locals(self, body: list[Stmt]) -> list[tuple[int, str, str]]:
-        out: list[tuple[int, str, str]] = []
+    def _collect_locals(self, body: list[Stmt]) -> list[tuple[object, str, str]]:
+        out: list[tuple[object, str, str]] = []
 
-        def walk(stmts: list[Stmt]) -> None:
+        def walk(stmts: list[Stmt], visible_types: dict[str, str]) -> None:
             for stmt in stmts:
                 if isinstance(stmt, LocalDecl):
-                    out.append((id(stmt), stmt.name, self.owner._canonical_type_name(stmt.type_name)))
+                    canonical = self.owner._canonical_type_name(stmt.type_name)
+                    out.append((id(stmt), stmt.name, canonical))
+                    visible_types[stmt.name] = canonical
                     continue
                 if isinstance(stmt, IfStmt):
-                    walk(stmt.then_body)
-                    walk(stmt.else_body)
+                    walk(stmt.then_body, dict(visible_types))
+                    walk(stmt.else_body, dict(visible_types))
                     continue
                 if isinstance(stmt, WhileStmt):
-                    walk(stmt.body)
+                    walk(stmt.body, dict(visible_types))
+                    continue
+                if isinstance(stmt, ForStmt):
+                    loop_type = self._infer_for_loop_type(stmt, visible_types)
+                    out.append((id(stmt), stmt.var_name, loop_type))
+                    out.append((self._for_limit_slot_key(stmt), f"{stmt.var_name}__limit", loop_type))
+                    out.append((self._for_step_slot_key(stmt), f"{stmt.var_name}__step", loop_type))
+                    loop_scope = dict(visible_types)
+                    loop_scope[stmt.var_name] = loop_type
+                    walk(stmt.body, loop_scope)
 
-        walk(body)
+        walk(body, {})
         return out
+
+    def _infer_for_loop_type(self, stmt: ForStmt, visible_types: dict[str, str]) -> str:
+        expr_types = [
+            self._infer_static_expr_type(stmt.start, visible_types),
+            self._infer_static_expr_type(stmt.stop, visible_types),
+        ]
+        if stmt.step is not None:
+            expr_types.append(self._infer_static_expr_type(stmt.step, visible_types))
+        if any(type_name not in {"int", "float"} for type_name in expr_types):
+            raise ValueError(
+                f"for loop variable '{stmt.var_name}' expects numeric bounds and step in function {self.symbol.name}"
+            )
+        return "float" if "float" in expr_types else "int"
+
+    def _infer_static_expr_type(self, expr: Expr, visible_types: dict[str, str]) -> str:
+        if isinstance(expr, Name):
+            local_type = visible_types.get(expr.value)
+            if local_type is not None:
+                return local_type
+            location = self.param_map.get(expr.value) or self.task_var_map.get(expr.value)
+            if location is not None:
+                return location.type_name
+            const_value = self.try_resolve_const_expr(expr)
+            if const_value is not None:
+                return const_value.type_name
+            raise ValueError(f"Unknown variable '{expr.value}' in function {self.symbol.name}")
+        if isinstance(expr, Number):
+            return "float" if "." in expr.text else "int"
+        if isinstance(expr, UnaryOp):
+            if expr.op in {"not", "!"}:
+                return "bool"
+            return self._infer_static_expr_type(expr.operand, visible_types)
+        if isinstance(expr, BinaryOp):
+            if expr.op in {"&&", "||", "==", "!=", ">", "<", ">=", "<="}:
+                return "bool"
+            left_type = self._infer_static_expr_type(expr.left, visible_types)
+            right_type = self._infer_static_expr_type(expr.right, visible_types)
+            return "float" if "float" in {left_type, right_type} else left_type
+        if isinstance(expr, BoolLit):
+            return "bool"
+        if isinstance(expr, StringLit):
+            return "string"
+        if isinstance(expr, NullLit):
+            return "object"
+        if isinstance(expr, Attribute):
+            const_value = self.try_resolve_const_expr(expr)
+            if const_value is not None:
+                return const_value.type_name
+        if isinstance(expr, Call):
+            target = self.resolve_call_target(expr.callee)
+            return target.return_type
+        if isinstance(expr, RunCall):
+            _, target = self.owner.build_run_call_target(expr.task_name)
+            return target.return_type
+        raise ValueError(f"Unable to infer type for for-loop expression {expr!r} in function {self.symbol.name}")
+
+    def _for_limit_slot_key(self, stmt: ForStmt) -> tuple[str, int]:
+        return ("for_limit", id(stmt))
+
+    def _for_step_slot_key(self, stmt: ForStmt) -> tuple[str, int]:
+        return ("for_step", id(stmt))
 
     def bind_local(self, name: str, location: VarLocation) -> None:
         self.local_scope_stack[-1][name] = location

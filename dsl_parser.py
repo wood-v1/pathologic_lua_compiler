@@ -17,6 +17,7 @@ try:
         EventToggleStmt,
         Expr,
         ExprStmt,
+        ForStmt,
         FunctionDef,
         IfStmt,
         LocalDecl,
@@ -48,6 +49,7 @@ except ImportError:
         EventToggleStmt,
         Expr,
         ExprStmt,
+        ForStmt,
         FunctionDef,
         IfStmt,
         LocalDecl,
@@ -76,6 +78,7 @@ KEYWORDS = {
     "end",
     "extends",
     "false",
+    "for",
     "function",
     "continue",
     "const",
@@ -421,6 +424,21 @@ class Parser:
             body = self.parse_block({"end"})
             self.expect("end")
             return WhileStmt(cond=cond, body=body)
+        if self.at("for"):
+            self.advance()
+            var_name = self.expect("IDENT").value
+            self.expect("=")
+            start = self.parse_expr()
+            self.expect(",")
+            stop = self.parse_expr()
+            step = None
+            if self.at(","):
+                self.advance()
+                step = self.parse_expr()
+            self.expect("do")
+            body = self.parse_block({"end"})
+            self.expect("end")
+            return ForStmt(var_name=var_name, start=start, stop=stop, step=step, body=body)
         if self.at("return"):
             self.advance()
             if self.at("end", "else", "EOF"):
