@@ -43,6 +43,8 @@ class FunctionCompileContext:
         call_mode: str,
         task_var_map: Optional[dict[str, VarLocation]] = None,
         scope_const_map: Optional[dict[str, ConstValue]] = None,
+        module_var_map: Optional[dict[str, VarLocation]] = None,
+        module_qualified_var_maps: Optional[dict[str, dict[str, VarLocation]]] = None,
         method_symbols: Optional[dict[str, FunctionSymbol]] = None,
         super_symbols: Optional[dict[str, FunctionSymbol]] = None,
     ):
@@ -54,6 +56,8 @@ class FunctionCompileContext:
         self.param_map = {name: VarLocation("param", index, type_name) for index, (name, type_name) in enumerate(symbol.params)}
         self.task_var_map = task_var_map or {}
         self.scope_const_map = scope_const_map if scope_const_map is not None else self._build_scope_const_map()
+        self.module_var_map = module_var_map or {}
+        self.module_qualified_var_maps = module_qualified_var_maps or {}
         self.method_symbols = method_symbols or {}
         self.super_symbols = super_symbols or {}
         self.locals = self._collect_locals(symbol.body)
@@ -194,8 +198,21 @@ class FunctionCompileContext:
                 f"Function {self.symbol.name} cannot return null from a {self.symbol.return_type} function"
             )
 
-        return_ref = self.ref_for_frame_index(0, 1)
+        return_ref = self.ref_for_frame_index(0)
+        direct_literal = self.try_render_inline_value(stmt.value, preferred_type=self.symbol.return_type)
+        if direct_literal is not None:
+            self.asm.emit(f"{return_ref} = {direct_literal}")
+            self.asm.emit(f"Return(); Pop({len(self.locals)})")
+            return
+
+        direct_ref = self.try_direct_ref(stmt.value)
+        if direct_ref is not None:
+            self.emit_move(return_ref, direct_ref[0])
+            self.asm.emit(f"Return(); Pop({len(self.locals)})")
+            return
+
         self.compile_expr(stmt.value)
+        return_ref = self.ref_for_frame_index(0)
         self.emit_move(return_ref, "Stack[-1]")
         self.asm.emit("Pop(1)")
         self.temp_depth -= 1
@@ -412,6 +429,10 @@ class FunctionCompileContext:
             if const_value is not None:
                 self.push_const_value(const_value)
                 return const_value.type_name
+            qualified_module_var = self.try_resolve_qualified_module_var(expr)
+            if qualified_module_var is not None:
+                self.push_var(qualified_module_var)
+                return qualified_module_var.type_name
             vector_component = self.try_resolve_vector_component_target(expr)
             if vector_component is not None:
                 location, component_index = vector_component
@@ -593,7 +614,7 @@ class FunctionCompileContext:
             push_count = 0
             object_push_order: Optional[int] = None
             if obj_location is not None:
-                if obj_location.kind == "task":
+                if obj_location.kind in {"task", "module"}:
                     obj_var = obj_location.index
                     is_task_object = True
                 else:
@@ -741,6 +762,8 @@ class FunctionCompileContext:
     def try_direct_location(self, expr: Expr) -> Optional[VarLocation]:
         if isinstance(expr, Name):
             return self.try_resolve_name(expr.value)
+        if isinstance(expr, Attribute):
+            return self.try_resolve_qualified_module_var(expr)
         return None
 
     def try_emit_direct_assignment(self, location: VarLocation, expr: Expr) -> bool:
@@ -797,6 +820,8 @@ class FunctionCompileContext:
                 return scope[name]
         if name in self.param_map:
             return self.param_map[name]
+        if name in self.module_var_map:
+            return self.module_var_map[name]
         if name in self.task_var_map:
             return self.task_var_map[name]
         return None
@@ -820,6 +845,9 @@ class FunctionCompileContext:
             vector_component = self.try_resolve_vector_component_target(target)
             if vector_component is not None:
                 return vector_component[0]
+            qualified_module_var = self.try_resolve_qualified_module_var(target)
+            if qualified_module_var is not None:
+                return qualified_module_var
             if self.try_resolve_const_expr(target) is not None:
                 if isinstance(target.base, Name):
                     const_name = f"{target.base.value}.{target.name}"
@@ -841,6 +869,14 @@ class FunctionCompileContext:
         if component_index is None:
             return None
         return location, component_index
+
+    def try_resolve_qualified_module_var(self, expr: Expr) -> Optional[VarLocation]:
+        if not isinstance(expr, Attribute) or not isinstance(expr.base, Name):
+            return None
+        module_vars = self.module_qualified_var_maps.get(expr.base.value)
+        if module_vars is None:
+            return None
+        return module_vars.get(expr.name)
 
     def try_resolve_const_expr(self, expr: Expr) -> Optional[ConstValue]:
         if isinstance(expr, Name):
@@ -908,7 +944,7 @@ class FunctionCompileContext:
         return self.ref_for_location_with_extra(location, 0)
 
     def ref_for_location_with_extra(self, location: VarLocation, extra_temps: int) -> str:
-        if location.kind == "task":
+        if location.kind in {"task", "module"}:
             return f"Stack[{location.index} + Tasks[-1].StackPointer]"
 
         if location.kind == "param":
@@ -935,7 +971,7 @@ class FunctionCompileContext:
         self.asm.emit(f"{dest_ref} = {src_ref}")
 
     def push_var(self, location: VarLocation) -> None:
-        if location.kind == "task":
+        if location.kind in {"task", "module"}:
             self.asm.emit(f"Push( Stack[{location.index} + Tasks[-1].StackPointer] )")
         else:
             self.asm.emit(f"Push( {self.ref_for_location(location)} )")
@@ -970,6 +1006,19 @@ class FunctionCompileContext:
                     raise ValueError(f"Unknown super method {callee.name}")
                 return CallTarget("internal", callee.name, base_symbol.label, base_symbol.params, base_symbol.return_type)
 
+            if isinstance(callee.base, Name):
+                module = self.owner.imported_modules.get(callee.base.value)
+                if module is not None:
+                    for fn in module.functions:
+                        if fn.name == callee.name:
+                            return CallTarget(
+                                "internal",
+                                callee.name,
+                                f"module_{fn.name}",
+                                tuple((param.name, param.type_name) for param in fn.params),
+                                fn.return_type,
+                            )
+
             return CallTarget("object", callee.name, None, (), "void", object_expr=callee.base)
 
         raise ValueError(f"Unsupported callee: {callee!r}")
@@ -995,6 +1044,9 @@ class FunctionCompileContext:
             const_value = self.try_resolve_const_expr(expr)
             if const_value is not None:
                 return const_value.type_name
+            qualified_module_var = self.try_resolve_qualified_module_var(expr)
+            if qualified_module_var is not None:
+                return qualified_module_var.type_name
             vector_component = self.try_resolve_vector_component_target(expr)
             if vector_component is not None:
                 return "float"
@@ -1142,7 +1194,7 @@ class FunctionCompileContext:
             local_type = visible_types.get(expr.value)
             if local_type is not None:
                 return local_type
-            location = self.param_map.get(expr.value) or self.task_var_map.get(expr.value)
+            location = self.param_map.get(expr.value) or self.module_var_map.get(expr.value) or self.task_var_map.get(expr.value)
             if location is not None:
                 return location.type_name
             const_value = self.try_resolve_const_expr(expr)
@@ -1184,6 +1236,9 @@ class FunctionCompileContext:
             const_value = self.try_resolve_const_expr(expr)
             if const_value is not None:
                 return const_value.type_name
+            qualified_module_var = self.try_resolve_qualified_module_var(expr)
+            if qualified_module_var is not None:
+                return qualified_module_var.type_name
             base_type = self._infer_static_expr_type(expr.base, visible_types)
             if base_type == "cvector" and self._vector_component_index(expr.name) is not None:
                 return "float"
@@ -1295,6 +1350,10 @@ class FunctionCompileContext:
         if location.kind == "task":
             for name, task_location in self.task_var_map.items():
                 if task_location == location:
+                    return name
+        if location.kind == "module":
+            for name, module_location in self.module_var_map.items():
+                if module_location == location:
                     return name
         return f"{location.kind}[{location.index}]"
 

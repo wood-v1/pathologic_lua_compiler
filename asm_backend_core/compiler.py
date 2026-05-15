@@ -53,6 +53,7 @@ class TaskRuntimeInfo:
 
 class ScriptCompiler:
     ACTIVE_TASK_SLOT_NAME = "__active_task_id"
+    MODULE_INIT_LABEL = "__module_init"
 
     def __init__(self, program: Program, source_path: Path):
         if program.task is None:
@@ -84,7 +85,7 @@ class ScriptCompiler:
         self.module_functions = self._build_module_function_map()
         self.module_const_values = self._build_module_const_values()
         self.named_task_const_values = self._build_named_task_const_values()
-        self.task_vars, self.task_runtimes = self._build_task_runtimes()
+        self.task_vars, self.task_runtimes, self.module_var_slots = self._build_runtime_state()
         self.task_runtime_by_name = {runtime.name: runtime for runtime in self.task_runtimes}
         self.main_task_runtime = self.task_runtime_by_name[self.main_task.name]
         self.active_task_location = VarLocation("task", 0, "int") if self.has_dynamic_tasks else None
@@ -94,6 +95,7 @@ class ScriptCompiler:
         self._compile_main()
         self._compile_task_functions()
         self._compile_event_wrappers()
+        self._compile_module_init()
         self._compile_module_functions()
         return self.build_script_header(), self.asm.render()
 
@@ -467,14 +469,24 @@ class ScriptCompiler:
             return 2
         return None
 
-    def _build_task_runtimes(self) -> tuple[list[tuple[str, str]], list[TaskRuntimeInfo]]:
+    def _build_runtime_state(self) -> tuple[list[tuple[str, str]], list[TaskRuntimeInfo], dict[str, dict[str, VarLocation]]]:
         task_vars: list[tuple[str, str]] = []
         runtimes: list[TaskRuntimeInfo] = []
+        module_var_slots: dict[str, dict[str, VarLocation]] = {}
         next_slot = 0
 
         if self.has_dynamic_tasks:
             task_vars.append((self.ACTIVE_TASK_SLOT_NAME, "int"))
             next_slot = 1
+
+        for module in self.imported_modules.values():
+            slots: dict[str, VarLocation] = {}
+            for var in module.vars:
+                canonical_type = self._canonical_type_name(var.type_name)
+                slots[var.name] = VarLocation("module", next_slot, canonical_type)
+                task_vars.append((f"{module.name}.{var.name}", canonical_type))
+                next_slot += 1
+            module_var_slots[module.name] = slots
 
         for task_id, task_name in enumerate(self.task_order):
             effective_var_names = self._build_effective_task_vars(task_name)
@@ -502,7 +514,16 @@ class ScriptCompiler:
                 )
             )
 
-        return task_vars, runtimes
+        return task_vars, runtimes, module_var_slots
+
+    def _build_module_init_body(self) -> list[Stmt]:
+        body: list[Stmt] = []
+        for module in self.imported_modules.values():
+            for var in module.vars:
+                if var.init is None:
+                    continue
+                body.append(Assign(target=Attribute(Name(module.name), var.name), value=var.init))
+        return body
 
     def _task_inheritance_chain(self, task_name: str) -> list[TaskDef]:
         chain: list[TaskDef] = []
@@ -626,6 +647,8 @@ class ScriptCompiler:
             raise ValueError("Entry init() must not require parameters")
 
         self.asm.mark("main")
+        if self._build_module_init_body():
+            self.asm.emit(f"Call2 {{{self.MODULE_INIT_LABEL}}}")
         if self.active_task_location is not None:
             self.asm.emit(f"{self.ref_for_location(self.active_task_location)} = (int) {self.main_task_runtime.task_id}")
         self.asm.emit(f"Call2 {{{init_symbol.label}}}")
@@ -640,6 +663,8 @@ class ScriptCompiler:
                     call_mode=call_mode,
                     task_var_map=runtime.var_slots,
                     scope_const_map=runtime.const_values,
+                    module_var_map={},
+                    module_qualified_var_maps=self.module_var_slots,
                     method_symbols=runtime.method_symbols,
                     super_symbols={},
                 )
@@ -650,6 +675,8 @@ class ScriptCompiler:
                     call_mode=call_mode,
                     task_var_map=runtime.var_slots,
                     scope_const_map=runtime.const_values,
+                    module_var_map={},
+                    module_qualified_var_maps=self.module_var_slots,
                     method_symbols=runtime.method_symbols,
                     super_symbols=runtime.super_symbols,
                 )
@@ -670,9 +697,34 @@ class ScriptCompiler:
                     call_mode="internal",
                     task_var_map={},
                     scope_const_map=self.module_const_values.get(module.name, {}),
+                    module_var_map=self.module_var_slots.get(module.name, {}),
+                    module_qualified_var_maps=self.module_var_slots,
                     method_symbols={},
                     super_symbols={},
                 )
+
+    def _compile_module_init(self) -> None:
+        body = self._build_module_init_body()
+        if not body:
+            return
+        symbol = FunctionSymbol(
+            name="__module_init",
+            params=(),
+            return_type="void",
+            body=body,
+            label=self.MODULE_INIT_LABEL,
+            kind="module_init",
+        )
+        self._compile_function(
+            symbol,
+            call_mode="internal",
+            task_var_map={},
+            scope_const_map={},
+            module_var_map={},
+            module_qualified_var_maps=self.module_var_slots,
+            method_symbols={},
+            super_symbols={},
+        )
 
     def _compile_function(
         self,
@@ -680,6 +732,8 @@ class ScriptCompiler:
         call_mode: str,
         task_var_map: dict[str, VarLocation],
         scope_const_map: dict[str, ConstValue],
+        module_var_map: Optional[dict[str, VarLocation]],
+        module_qualified_var_maps: dict[str, dict[str, VarLocation]],
         method_symbols: dict[str, FunctionSymbol],
         super_symbols: dict[str, FunctionSymbol],
     ) -> None:
@@ -689,6 +743,8 @@ class ScriptCompiler:
             call_mode,
             task_var_map=task_var_map,
             scope_const_map=scope_const_map,
+            module_var_map=module_var_map,
+            module_qualified_var_maps=module_qualified_var_maps,
             method_symbols=method_symbols,
             super_symbols=super_symbols,
         )

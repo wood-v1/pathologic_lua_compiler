@@ -23,6 +23,7 @@ class Program:
 @dataclass
 class ModuleDef:
     name: str
+    vars: list["TaskVar"]
     consts: list["ConstDef"]
     functions: list["FunctionDef"]
 

@@ -276,15 +276,28 @@ class Parser:
         self.expect("module")
         name = self.expect("IDENT").value
         self.expect("do")
+        vars_: list[TaskVar] = []
         consts: list[ConstDef] = []
         functions: list[FunctionDef] = []
-        const_names: dict[str, tuple[str, Token]] = {}
+        binding_names: dict[str, tuple[str, Token]] = {}
         function_names: dict[str, tuple[str, Token]] = {}
         while not self.at("end", "EOF"):
             if self.at("local") and self._peek_kind(1) == "const":
                 const_name_tok = self.tokens[self.pos + 2]
-                self.ensure_unique_name(const_names, const_name_tok, "const", "module", name)
+                self.ensure_unique_name(binding_names, const_name_tok, "const", "module", name)
                 consts.append(self.parse_const())
+                continue
+            if self.at("local"):
+                self.advance()
+                var_name_tok = self.expect("IDENT")
+                self.expect(":")
+                type_name = self.expect_type_name()
+                self.ensure_unique_name(binding_names, var_name_tok, "local", "module", name)
+                init = None
+                if self.at("="):
+                    self.advance()
+                    init = self.parse_expr()
+                vars_.append(TaskVar(type_name, var_name_tok.value, init))
                 continue
             if self.at("const"):
                 tok = self.cur()
@@ -292,11 +305,17 @@ class Parser:
                     f"Unexpected token const at {tok.line}:{tok.col}: "
                     "use 'local const name: Type = expr'"
                 )
+            if self.at("var"):
+                tok = self.cur()
+                raise SyntaxError(
+                    f"Unexpected token var at {tok.line}:{tok.col}: "
+                    "module-level mutable declarations now use 'local name: Type = expr'"
+                )
             function_name_tok = self.tokens[self.pos + 1]
             self.ensure_unique_name(function_names, function_name_tok, "function", "module", name)
             functions.append(self.parse_function())
         self.expect("end")
-        return ModuleDef(name=name, consts=consts, functions=functions)
+        return ModuleDef(name=name, vars=vars_, consts=consts, functions=functions)
 
     def parse_task(self, keyword: str) -> TaskDef:
         self.expect(keyword)

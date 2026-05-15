@@ -31,6 +31,20 @@ One source file may contain imports plus one top-level definition:
 - `maintask Name do ... end`
 - `maintask Name extends BaseTask do .. end`
 
+## DSL Units
+
+`maintask` is the entry script. A compiled `.bin` starts here, and the entry file must define exactly one `maintask`.
+
+`task` is a reusable runnable behavior. It can hold persistent task state, define events, and be started from another script with `run TaskName(...)`. `modules/timed_loop.lua` is an example of an imported file that exports a `task`, not a `module`.
+
+`module` is shared library-style code. It can expose functions, `local const` values, and mutable module-scope `local` state. Module mutable locals are accessed as `module_name.value` outside the module and unqualified inside that module's own functions.
+
+`import "name"` resolves from two places:
+
+- `<current source dir>/name.lua`
+- `modules/name.lua`
+
+
 Minimal example:
 
 ```lua
@@ -56,6 +70,7 @@ Dynamic tiredness property change in timed loop at `examples/ppmm_stats_effect.l
 Supported pieces of the language:
 
 - imports from `<source dir>/<name>.lua` and `modules/<name>.lua`
+- mutable module locals: `local counter: int = 0`, accessed as `module_name.counter` outside the module and unqualified inside module functions
 - task vars: `local flag: bool` or `local timer: float = 0.3`
 - task/module constants: `local const EventId: int = 11`
 - locals: `local dt: float = 0.3`
@@ -66,7 +81,6 @@ Supported pieces of the language:
 - vector component reads and writes via `.x`, `.y`, `.z`
 - `super.method(...)`
 - `run TaskName(...)` to switch the active reusable task and call its `init(...)`
-- legacy `.sc/.sci` call sugar: `@Func(...)` and `obj->Method(...)`
 - intrinsic `index(vectorExpr, numericLiteral)`
 - lexical local shadowing, including task-level const shadowing inside functions
 
@@ -115,6 +129,7 @@ Additional compatibility and expression examples:
 - `examples/event_control.lua`
 - `examples/func_exist_player.lua`
 - `examples/logical_ops.lua`
+- `examples/module_mutable_globals.lua`
 - `examples/null_checks.lua`
 - `examples/arithmetic_ops.lua`
 - `examples/vector_ops.lua`
