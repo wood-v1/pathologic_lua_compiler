@@ -747,6 +747,7 @@ class ScriptCompiler:
             module_qualified_var_maps=module_qualified_var_maps,
             method_symbols=method_symbols,
             super_symbols=super_symbols,
+            global_symbols=self.main_task_runtime.method_symbols,
         )
         ctx.compile()
 

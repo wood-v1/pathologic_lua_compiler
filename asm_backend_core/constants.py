@@ -1,6 +1,9 @@
 EVENT_METHODS = {
     "OnUse": 0,
+    # Event id 1 is reused by different script contexts: actor-like scripts treat it
+    # as OnSee, while UI-like scripts use the same slot for OnUpdate.
     "OnSee": 1,
+    "OnUpdate": 1,
     "OnStopSee": 2,
     "OnHear": 3,
     "OnStopHear": 4,

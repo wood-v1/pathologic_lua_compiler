@@ -48,6 +48,7 @@ class FunctionCompileContext:
         module_qualified_var_maps: Optional[dict[str, dict[str, VarLocation]]] = None,
         method_symbols: Optional[dict[str, FunctionSymbol]] = None,
         super_symbols: Optional[dict[str, FunctionSymbol]] = None,
+        global_symbols: Optional[dict[str, FunctionSymbol]] = None,
     ):
         self.owner = owner
         self.asm = owner.asm
@@ -61,6 +62,7 @@ class FunctionCompileContext:
         self.module_qualified_var_maps = module_qualified_var_maps or {}
         self.method_symbols = method_symbols or {}
         self.super_symbols = super_symbols or {}
+        self.global_symbols = global_symbols or {}
         self.locals = self._collect_locals(symbol.body)
         self.local_decl_locations = {
             decl_key: VarLocation("local", index, type_name)
@@ -1020,6 +1022,18 @@ class FunctionCompileContext:
                 if base_symbol is None:
                     raise ValueError(f"Unknown super method {callee.name}")
                 return CallTarget("internal", callee.name, base_symbol.label, base_symbol.params, base_symbol.return_type)
+
+            if isinstance(callee.base, Name) and callee.base.value == "global":
+                global_symbol = self.global_symbols.get(callee.name)
+                if global_symbol is None:
+                    raise ValueError(f"Unknown global method {callee.name}")
+                return CallTarget(
+                    "internal",
+                    callee.name,
+                    global_symbol.label,
+                    global_symbol.params,
+                    global_symbol.return_type,
+                )
 
             if isinstance(callee.base, Name):
                 module = self.owner.imported_modules.get(callee.base.value)

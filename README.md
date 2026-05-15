@@ -77,6 +77,7 @@ Supported pieces of the language:
 - functions with typed params and return type
 - `if`, `while`, numeric `for`, `return`, `continue`, `break`
 - `enable OnEventName` and `disable OnEventName`
+- imported task methods may call `global.MethodName(...)` to forward into the `maintask`
 - expressions: names, numbers, strings, booleans, `null`, vector literals like `[0, 10, 0]`, unary `not` / `!` / `-`, arithmetic, comparisons, `&&`, `||`, dot product `v1 | v2`, calls, qualified consts like `std.EventId`
 - vector component reads and writes via `.x`, `.y`, `.z`
 - `super.method(...)`
@@ -129,6 +130,7 @@ Additional compatibility and expression examples:
 - `examples/event_control.lua`
 - `examples/break_loops.lua`
 - `examples/func_exist_player.lua`
+- `examples/global_event_bridge.lua`
 - `examples/logical_ops.lua`
 - `examples/module_mutable_globals.lua`
 - `examples/null_checks.lua`
