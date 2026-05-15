@@ -15,6 +15,8 @@ The project is split into three layers:
 
 Within `asm_backend_core`, imports are intentionally centralized through `asm_backend_core/dsl_runtime.py` so backend modules do not each carry their own fallback import logic.
 
+`modules/` is a DSL library search path used by `import "name"`. Files there can export a `module`, a reusable `task`, or other importable DSL units; the folder name is a convention, not a type guarantee.
+
 ## Python Modules
 
 ### `__init__.py`
@@ -57,29 +59,35 @@ Defines the abstract syntax tree used by the DSL parser and ASM backend.
 Classes:
 - `Token`: lexical token with source position.
 - `Program`: top-level parsed file, including imports and one of maintask, reusable task, or module.
-- `ModuleDef`: DSL module with constants and functions.
-- `TaskVar`: task-level variable declaration.
-- `ConstDef`: constant declaration.
+- `ModuleDef`: DSL module with mutable module vars, constants, and functions.
+- `TaskVar`: task-level or module-level variable declaration.
+- `ConstDef`: typed constant declaration.
 - `Param`: function parameter declaration.
 - `TaskDef`: task or maintask definition, including inherited base name, vars, consts, and functions.
 - `FunctionDef`: function signature and body.
 - `Stmt`: base class for all statement nodes.
 - `LocalDecl`: local variable declaration statement.
 - `Assign`: assignment statement.
+- `ForStmt`: Lua-style numeric `for` loop statement.
 - `IfStmt`: conditional statement.
 - `WhileStmt`: loop statement.
 - `ReturnStmt`: return statement.
 - `ContinueStmt`: loop continue statement.
+- `BreakStmt`: loop break statement.
+- `EventToggleStmt`: `enable` / `disable` event statement.
 - `ExprStmt`: standalone expression statement, currently used mainly for call statements.
 - `Expr`: base class for all expression nodes.
 - `Name`: identifier reference.
 - `Number`: numeric literal.
 - `StringLit`: string literal.
 - `BoolLit`: boolean literal.
+- `NullLit`: null object literal.
+- `VectorLit`: vector literal such as `[0, 10, 0]`.
 - `UnaryOp`: unary operator expression.
 - `BinaryOp`: binary operator expression.
 - `Attribute`: attribute access such as `native.Trace` or `super.init`.
 - `Call`: function or method call expression.
+- `RunCall`: task-state transition call used by `run TaskName(...)`.
 
 ### `dsl_imports.py`
 
@@ -119,7 +127,15 @@ None.
 ### `asm_backend_core/constants.py`
 
 Purpose:
-Stores small backend-wide constant maps such as event ids and type aliases.
+Stores backend-wide constant maps such as event ids and type aliases.
+
+Classes:
+None.
+
+### `asm_backend_core/native_api.py`
+
+Purpose:
+Defines the native API registry used to validate `native.*` calls and old-style `@Func(...)` call arities against the assembler/runtime surface.
 
 Classes:
 None.
@@ -161,12 +177,13 @@ Purpose:
 Owns whole-program compilation, import resolution, constant evaluation, task/function symbol preparation, and final ASM rendering helpers.
 
 Classes:
+- `TaskRuntimeInfo`: compiled runtime description for a maintask or reusable task, including vars, methods, and inheritance-resolved metadata.
 - `ScriptCompiler`: top-level compiler that turns a parsed `Program` into `AsmScript` metadata plus a rendered instruction stream.
 
 ### `asm_backend_core/context.py`
 
 Purpose:
-Compiles a single function body into low-level stack-based ASM instructions.
+Compiles a single function body into low-level stack-based ASM instructions, including locals, loops, null checks, vector operations, event toggles, module vars, `run`, and `global.*` forwarding.
 
 Classes:
 - `FunctionCompileContext`: function-scoped code generator that resolves locals, task vars, constants, control flow, expressions, and calls.
