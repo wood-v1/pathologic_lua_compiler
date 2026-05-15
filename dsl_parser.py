@@ -11,6 +11,7 @@ try:
         Attribute,
         BinaryOp,
         BoolLit,
+        BreakStmt,
         Call,
         ConstDef,
         ContinueStmt,
@@ -44,6 +45,7 @@ except ImportError:
         Attribute,
         BinaryOp,
         BoolLit,
+        BreakStmt,
         Call,
         ConstDef,
         ContinueStmt,
@@ -82,6 +84,7 @@ KEYWORDS = {
     "false",
     "for",
     "function",
+    "break",
     "continue",
     "const",
     "disable",
@@ -468,6 +471,9 @@ class Parser:
         if self.at("continue"):
             self.advance()
             return ContinueStmt()
+        if self.at("break"):
+            self.advance()
+            return BreakStmt()
         if self.at("enable", "disable"):
             return self.parse_event_toggle_stmt()
 

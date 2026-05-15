@@ -75,7 +75,7 @@ Supported pieces of the language:
 - task/module constants: `local const EventId: int = 11`
 - locals: `local dt: float = 0.3`
 - functions with typed params and return type
-- `if`, `while`, numeric `for`, `return`, `continue`
+- `if`, `while`, numeric `for`, `return`, `continue`, `break`
 - `enable OnEventName` and `disable OnEventName`
 - expressions: names, numbers, strings, booleans, `null`, vector literals like `[0, 10, 0]`, unary `not` / `!` / `-`, arithmetic, comparisons, `&&`, `||`, dot product `v1 | v2`, calls, qualified consts like `std.EventId`
 - vector component reads and writes via `.x`, `.y`, `.z`
@@ -127,6 +127,7 @@ Additional compatibility and expression examples:
 - `examples/for_loops.lua`
 - `examples/shadowing.lua`
 - `examples/event_control.lua`
+- `examples/break_loops.lua`
 - `examples/func_exist_player.lua`
 - `examples/logical_ops.lua`
 - `examples/module_mutable_globals.lua`

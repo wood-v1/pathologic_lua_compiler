@@ -115,6 +115,11 @@ class ContinueStmt(Stmt):
 
 
 @dataclass
+class BreakStmt(Stmt):
+    pass
+
+
+@dataclass
 class EventToggleStmt(Stmt):
     enabled: bool
     event_name: str

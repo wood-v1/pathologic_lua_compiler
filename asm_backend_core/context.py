@@ -8,6 +8,7 @@ from .dsl_runtime import (
     Attribute,
     BinaryOp,
     BoolLit,
+    BreakStmt,
     Call,
     ContinueStmt,
     EventToggleStmt,
@@ -69,6 +70,7 @@ class FunctionCompileContext:
         self.local_scope_declared_locations: list[set[VarLocation]] = [set()]
         self.definitely_null_locals: set[VarLocation] = set()
         self.loop_continue_labels: list[str] = []
+        self.loop_break_labels: list[str] = []
 
         if call_mode == "event":
             self.has_return_slot = False
@@ -157,11 +159,13 @@ class FunctionCompileContext:
             self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{end_label}}}; Pop(1)")
             self.temp_depth -= 1
             self.loop_continue_labels.append(continue_label)
+            self.loop_break_labels.append(end_label)
             self.push_local_scope()
             for inner in stmt.body:
                 self.compile_stmt(inner)
             self.pop_local_scope()
             self.loop_continue_labels.pop()
+            self.loop_break_labels.pop()
             self.asm.mark(continue_label)
             self.asm.emit(f"GOTO {{{loop_label}}}")
             self.asm.mark(end_label)
@@ -177,6 +181,10 @@ class FunctionCompileContext:
 
         if isinstance(stmt, ContinueStmt):
             self.compile_continue()
+            return
+
+        if isinstance(stmt, BreakStmt):
+            self.compile_break()
             return
 
         if isinstance(stmt, EventToggleStmt):
@@ -222,6 +230,11 @@ class FunctionCompileContext:
         if not self.loop_continue_labels:
             raise ValueError(f"continue used outside of a loop in function {self.symbol.name}")
         self.asm.emit(f"GOTO {{{self.loop_continue_labels[-1]}}}")
+
+    def compile_break(self) -> None:
+        if not self.loop_break_labels:
+            raise ValueError(f"break used outside of a loop in function {self.symbol.name}")
+        self.asm.emit(f"GOTO {{{self.loop_break_labels[-1]}}}")
 
     def compile_for_stmt(self, stmt: ForStmt) -> None:
         loop_location = self.local_decl_locations[id(stmt)]
@@ -288,10 +301,12 @@ class FunctionCompileContext:
             self.asm.emit(f"GOTO {{{body_label}}}")
 
         self.loop_continue_labels.append(continue_label)
+        self.loop_break_labels.append(end_label)
         self.asm.mark(body_label)
         for inner in stmt.body:
             self.compile_stmt(inner)
         self.loop_continue_labels.pop()
+        self.loop_break_labels.pop()
 
         self.asm.mark(continue_label)
         loop_update_ref = self.ref_for_location(loop_location)
