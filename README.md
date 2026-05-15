@@ -72,6 +72,8 @@ Supported pieces of the language:
 
 `null` is intended for `object` values only. Uninitialized `object` locals behave like `null`, and `&&` / `||` use short-circuit evaluation, so guard patterns like `obj != null && obj->FuncExist("GetPosition", 1)` are supported.
 
+Vector arithmetic follows the original engine semantics from game engine: supported forms are `Vector + Vector`, `Vector - Vector`, `Vector * scalar`, `Vector / scalar`, and dot product `Vector | Vector`. `Vector * Vector`, `Vector / Vector`, and `scalar * Vector` are intentionally rejected.
+
 Types currently used by the compiler:
 
 - `void`

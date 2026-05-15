@@ -470,6 +470,7 @@ class FunctionCompileContext:
                 raise ValueError(f"Cannot use arithmetic operator '{expr.op}' with null in function {self.symbol.name}")
             if expr.op in {">", "<", ">=", "<="} and (self.expr_contains_null(expr.left) or self.expr_contains_null(expr.right)):
                 raise ValueError(f"Cannot compare null with operator '{expr.op}' in function {self.symbol.name}")
+            result_type = self.infer_expr_type(expr)
             left_location = self.try_direct_location(expr.left)
             right_location = self.try_direct_location(expr.right)
             arithmetic_ops = {
@@ -491,31 +492,31 @@ class FunctionCompileContext:
                 self.compile_expr(expr.right)
                 if expr.op in arithmetic_ops:
                     self.asm.emit(f"Pop(1); Push({left_ref} {arithmetic_ops[expr.op]} Stack[-1]);")
-                    return self.infer_expr_type(expr)
+                    return result_type
                 if expr.op in compare_ops:
                     self.asm.emit(f"Pop(1); Push((bool) {left_ref} {compare_ops[expr.op]} Stack[-1])")
-                    return self.infer_expr_type(expr)
+                    return result_type
 
             if right_location is not None:
                 right_ref = self.ref_for_location_with_extra(right_location, 1)
                 self.compile_expr(expr.left)
                 if expr.op in arithmetic_ops:
                     self.asm.emit(f"Pop(1); Push(Stack[-1] {arithmetic_ops[expr.op]} {right_ref});")
-                    return self.infer_expr_type(expr)
+                    return result_type
                 if expr.op in compare_ops:
                     self.asm.emit(f"Pop(1); Push((bool) Stack[-1] {compare_ops[expr.op]} {right_ref})")
-                    return self.infer_expr_type(expr)
+                    return result_type
 
             self.compile_expr(expr.left)
             self.compile_expr(expr.right)
             if expr.op in arithmetic_ops:
                 self.asm.emit(f"Pop(2); Push(Stack[-2] {arithmetic_ops[expr.op]} Stack[-1]);")
                 self.temp_depth -= 1
-                return self.infer_expr_type(expr)
+                return result_type
             if expr.op in compare_ops:
                 self.asm.emit(f"Pop(2); Push((bool) Stack[-2] {compare_ops[expr.op]} Stack[-1])")
                 self.temp_depth -= 1
-                return self.infer_expr_type(expr)
+                return result_type
             raise ValueError(f"Unsupported binary operator: {expr.op}")
 
         if isinstance(expr, RunCall):
@@ -751,6 +752,7 @@ class FunctionCompileContext:
             return True
 
         if isinstance(expr, BinaryOp) and expr.op in {"+", "-", "*", "/", "|", "==", "!=", ">", "<", ">=", "<="}:
+            self.infer_expr_type(expr)
             left_location = self.try_direct_location(expr.left)
             right_location = self.try_direct_location(expr.right)
             if left_location is not None and right_location is not None:
@@ -1009,10 +1011,14 @@ class FunctionCompileContext:
             left_type = self.infer_expr_type(expr.left)
             right_type = self.infer_expr_type(expr.right)
             if left_type == "cvector" or right_type == "cvector":
-                if expr.op in {"+", "-"}:
+                if expr.op in {"+", "-"} and left_type == "cvector" and right_type == "cvector":
                     return "cvector"
-                if expr.op in {"*", "/"}:
+                if expr.op in {"*", "/"} and left_type == "cvector" and right_type in {"bool", "int", "float"}:
                     return "cvector"
+                raise ValueError(
+                    f"Unsupported vector arithmetic '{left_type} {expr.op} {right_type}' in function {self.symbol.name}; "
+                    "supported forms are Vector + Vector, Vector - Vector, Vector * scalar, Vector / scalar"
+                )
             if "float" in (left_type, right_type):
                 return "float"
             return left_type
@@ -1159,7 +1165,14 @@ class FunctionCompileContext:
             left_type = self._infer_static_expr_type(expr.left, visible_types)
             right_type = self._infer_static_expr_type(expr.right, visible_types)
             if left_type == "cvector" or right_type == "cvector":
-                return "cvector"
+                if expr.op in {"+", "-"} and left_type == "cvector" and right_type == "cvector":
+                    return "cvector"
+                if expr.op in {"*", "/"} and left_type == "cvector" and right_type in {"bool", "int", "float"}:
+                    return "cvector"
+                raise ValueError(
+                    f"Unsupported vector arithmetic '{left_type} {expr.op} {right_type}' in function {self.symbol.name}; "
+                    "supported forms are Vector + Vector, Vector - Vector, Vector * scalar, Vector / scalar"
+                )
             return "float" if "float" in {left_type, right_type} else left_type
         if isinstance(expr, BoolLit):
             return "bool"
