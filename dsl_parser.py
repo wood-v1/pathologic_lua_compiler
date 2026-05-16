@@ -152,7 +152,7 @@ class Tokenizer:
     def tokenize(self) -> list[Token]:
         tokens: list[Token] = []
         two_char = {"==", "!=", ">=", "<=", "->", "&&", "||"}
-        one_char = set("()[]=:+-*/,.<>@!|")
+        one_char = set("()[]=:+-*/,.<>@!|^")
 
         while True:
             self._skip_ws()
@@ -531,8 +531,14 @@ class Parser:
         return expr
 
     def parse_dot(self) -> Expr:
-        expr = self.parse_mul()
+        expr = self.parse_cross()
         while self.at("|"):
+            expr = BinaryOp(self.advance().kind, expr, self.parse_cross())
+        return expr
+
+    def parse_cross(self) -> Expr:
+        expr = self.parse_mul()
+        while self.at("^"):
             expr = BinaryOp(self.advance().kind, expr, self.parse_mul())
         return expr
 

@@ -485,6 +485,8 @@ class FunctionCompileContext:
                 return self.compile_logical_expr(expr)
             if expr.op == "|":
                 return self.compile_vector_dot_expr(expr)
+            if expr.op == "^":
+                return self.compile_vector_cross_expr(expr)
             if expr.op in {"==", "!="} and (self.expr_is_definitely_null(expr.left) or self.expr_is_definitely_null(expr.right)):
                 if isinstance(expr.left, NullLit) and not isinstance(expr.right, NullLit):
                     non_null_side = expr.right
@@ -504,7 +506,7 @@ class FunctionCompileContext:
                 else:
                     self.asm.emit("Pop(1); Push((bool) Stack[-1] != 0)")
                 return "bool"
-            if expr.op in {"+", "-", "*", "/"} and (self.expr_contains_null(expr.left) or self.expr_contains_null(expr.right)):
+            if expr.op in {"+", "-", "*", "/", "^"} and (self.expr_contains_null(expr.left) or self.expr_contains_null(expr.right)):
                 raise ValueError(f"Cannot use arithmetic operator '{expr.op}' with null in function {self.symbol.name}")
             if expr.op in {">", "<", ">=", "<="} and (self.expr_contains_null(expr.left) or self.expr_contains_null(expr.right)):
                 raise ValueError(f"Cannot compare null with operator '{expr.op}' in function {self.symbol.name}")
@@ -583,6 +585,16 @@ class FunctionCompileContext:
                 self.temp_depth -= cleanup
             return "float"
 
+        if target.kind == "sqrt":
+            if len(args) != 1:
+                raise ValueError("sqrt() expects exactly 1 argument")
+            arg_type = self.infer_expr_type(args[0])
+            if arg_type not in {"int", "float"}:
+                raise ValueError(f"sqrt() expects a numeric argument, got {arg_type} in function {self.symbol.name}")
+            self.compile_expr(args[0])
+            self.asm.emit("Pop(1); Push(Sqrt(Stack[-1]))")
+            return "float"
+
         if target.kind == "native":
             supported_arities = get_native_function_arities(target.name)
             if supported_arities is None:
@@ -592,18 +604,13 @@ class FunctionCompileContext:
                 raise ValueError(f"native.{target.name} expects {expected} args, got {len(args)}")
             if expect_result:
                 raise ValueError(f"Native call {target.name} is not supported as an expression yet")
-            arg_refs: list[str] = []
-            cleanup = 0
-            for arg in args:
-                arg_ref, _, arg_cleanup = self.compile_argument_ref(arg)
-                arg_refs.append(arg_ref)
-                cleanup += arg_cleanup
+            arg_specs, push_count = self.compile_positional_arg_specs(args)
+            arg_refs = self.resolve_positional_arg_refs(arg_specs, push_count)
             self.owner._intern_import(target.name, len(arg_refs))
             self.asm.emit(f"@ {target.name}({', '.join(arg_refs)})")
-            self.asm.emit("Pop(0)")
-            if cleanup:
-                self.asm.emit(f"Pop({cleanup})")
-                self.temp_depth -= cleanup
+            if push_count:
+                self.asm.emit(f"Pop({push_count})")
+                self.temp_depth -= push_count
             return "void"
 
         if target.kind == "object":
@@ -615,10 +622,10 @@ class FunctionCompileContext:
                 if len(args) != 2:
                     raise ValueError("Object method FuncExist expects 2 args")
                 arg_specs, push_count = self.compile_positional_arg_specs(args)
-                obj_direct = self.try_direct_ref(target.object_expr)
-                if obj_direct is None:
+                obj_location = self.try_direct_location(target.object_expr)
+                if obj_location is None:
                     raise ValueError("Object method FuncExist currently requires a named object variable")
-                obj_ref = obj_direct[0]
+                obj_ref = self.ref_for_location(obj_location)
                 arg_refs = self.resolve_positional_arg_refs(arg_specs, push_count)
                 self.asm.emit(f"Pop({push_count}); Push(IsFuncExist({obj_ref}, {arg_refs[0]}, {arg_refs[1]}))")
                 self.temp_depth += 1 - push_count
@@ -712,10 +719,11 @@ class FunctionCompileContext:
 
         self.asm.emit(f"Call2 {{{target.label}}}")
         if target.return_type == "void":
-            total_pop = arg_pop + (1 if used_scope_marker else 0)
+            cleanup_depth = arg_pop + (1 if used_scope_marker else 0)
+            total_pop = arg_pop
             if total_pop:
                 self.asm.emit(f"Pop({total_pop})")
-                self.temp_depth -= total_pop
+            self.temp_depth -= cleanup_depth
             return "void"
 
         if expect_result:
@@ -897,7 +905,10 @@ class FunctionCompileContext:
 
     def try_resolve_const_expr(self, expr: Expr) -> Optional[ConstValue]:
         if isinstance(expr, Name):
-            return self.scope_const_map.get(expr.value)
+            const_value = self.scope_const_map.get(expr.value)
+            if const_value is not None:
+                return const_value
+            return getattr(self.owner, "imported_const_values", {}).get(expr.value)
         if isinstance(expr, Attribute):
             base_const = self.try_resolve_const_expr(expr.base)
             if base_const is not None:
@@ -998,6 +1009,8 @@ class FunctionCompileContext:
         if isinstance(callee, Name):
             if callee.value == "index":
                 return CallTarget("index", callee.value, None, (), "float")
+            if callee.value == "sqrt":
+                return CallTarget("sqrt", callee.value, None, (("value", "float"),), "float")
 
             task_symbol = self.method_symbols.get(callee.value)
             if task_symbol is not None:
@@ -1087,6 +1100,15 @@ class FunctionCompileContext:
         if isinstance(expr, BinaryOp):
             if expr.op == "|":
                 return "float"
+            if expr.op == "^":
+                left_type = self.infer_expr_type(expr.left)
+                right_type = self.infer_expr_type(expr.right)
+                if left_type == "cvector" and right_type == "cvector":
+                    return "cvector"
+                raise ValueError(
+                    f"Unsupported vector arithmetic '{left_type} {expr.op} {right_type}' in function {self.symbol.name}; "
+                    "supported forms are Vector ^ Vector for cross product"
+                )
             if expr.op in {"&&", "||", "==", "!=", ">", "<", ">=", "<="}:
                 return "bool"
             left_type = self.infer_expr_type(expr.left)
@@ -1138,6 +1160,32 @@ class FunctionCompileContext:
         self.asm.emit("Pop(2); Push(Stack[-2] | Stack[-1]);")
         self.temp_depth -= 1
         return "float"
+
+    def compile_vector_cross_expr(self, expr: BinaryOp) -> str:
+        left_type = self.infer_expr_type(expr.left)
+        right_type = self.infer_expr_type(expr.right)
+        if left_type != "cvector" or right_type != "cvector":
+            raise ValueError(f"Operator '^' expects Vector operands in function {self.symbol.name}")
+
+        left_location = self.try_direct_location(expr.left)
+        right_location = self.try_direct_location(expr.right)
+        if left_location is not None:
+            left_ref = self.ref_for_location_with_extra(left_location, 1)
+            self.compile_expr(expr.right)
+            self.asm.emit(f"Pop(1); Push({left_ref} ^ Stack[-1]);")
+            return "cvector"
+
+        if right_location is not None:
+            right_ref = self.ref_for_location_with_extra(right_location, 1)
+            self.compile_expr(expr.left)
+            self.asm.emit(f"Pop(1); Push(Stack[-1] ^ {right_ref});")
+            return "cvector"
+
+        self.compile_expr(expr.left)
+        self.compile_expr(expr.right)
+        self.asm.emit("Pop(2); Push(Stack[-2] ^ Stack[-1]);")
+        self.temp_depth -= 1
+        return "cvector"
 
     def compile_logical_expr(self, expr: BinaryOp) -> str:
         end_label = self.owner._new_label("logic_end")
@@ -1241,6 +1289,15 @@ class FunctionCompileContext:
         if isinstance(expr, BinaryOp):
             if expr.op == "|":
                 return "float"
+            if expr.op == "^":
+                left_type = self._infer_static_expr_type(expr.left, visible_types)
+                right_type = self._infer_static_expr_type(expr.right, visible_types)
+                if left_type == "cvector" and right_type == "cvector":
+                    return "cvector"
+                raise ValueError(
+                    f"Unsupported vector arithmetic '{left_type} {expr.op} {right_type}' in function {self.symbol.name}; "
+                    "supported forms are Vector ^ Vector for cross product"
+                )
             if expr.op in {"&&", "||", "==", "!=", ">", "<", ">=", "<="}:
                 return "bool"
             left_type = self._infer_static_expr_type(expr.left, visible_types)

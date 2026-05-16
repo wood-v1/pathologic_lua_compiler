@@ -55,6 +55,12 @@ maintask VectorOps do
       native.Trace("OK: vector division")
     end
 
+    local cross: Vector = [1, 0, 0] ^ [0, 1, 0]
+    printV("VCross", cross)
+    if cross.x == 0.0 && cross.y == 0.0 && cross.z == 1.0 then
+      native.Trace("OK: vector cross product")
+    end
+
     return
   end
 

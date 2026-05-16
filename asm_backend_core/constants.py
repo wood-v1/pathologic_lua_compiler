@@ -1,4 +1,7 @@
 EVENT_METHODS = {
+    # Event id 0 is reused by different script contexts: actor-like scripts treat it
+    # as OnUse, while UI-like scripts use the same slot for OnDraw.
+    "OnDraw": 0,
     "OnUse": 0,
     # Event id 1 is reused by different script contexts: actor-like scripts treat it
     # as OnSee, while UI-like scripts use the same slot for OnUpdate.

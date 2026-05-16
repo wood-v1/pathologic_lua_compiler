@@ -84,6 +84,7 @@ class ScriptCompiler:
 
         self.module_functions = self._build_module_function_map()
         self.module_const_values = self._build_module_const_values()
+        self.imported_const_values = self._build_imported_const_value_map()
         self.named_task_const_values = self._build_named_task_const_values()
         self.task_vars, self.task_runtimes, self.module_var_slots = self._build_runtime_state()
         self.task_runtime_by_name = {runtime.name: runtime for runtime in self.task_runtimes}
@@ -100,6 +101,11 @@ class ScriptCompiler:
         return self.build_script_header(), self.asm.render()
 
     def build_script_header(self) -> AsmScript:
+        run_op_label = "main"
+        init_symbol = self.main_task_runtime.method_symbols.get("init")
+        if init_symbol is not None and not self.has_dynamic_tasks and not self._build_module_init_body():
+            run_op_label = init_symbol.label
+
         events = []
         for name, event_id in EVENT_METHODS.items():
             if self.has_dynamic_tasks:
@@ -118,7 +124,7 @@ class ScriptCompiler:
         return AsmScript(
             strings=tuple(self.string_pool),
             imports=tuple(self.import_table),
-            run_op_label="main",
+            run_op_label=run_op_label,
             run_task=0,
             tasks=(
                 TaskInfo(
@@ -252,6 +258,21 @@ class ScriptCompiler:
         for task_name in self.named_tasks:
             self._resolve_task_consts(task_name, cache, set())
         return cache
+
+    def _build_imported_const_value_map(self) -> dict[str, ConstValue]:
+        flat: dict[str, ConstValue] = {}
+        owners: dict[str, str] = {}
+        for module_name, consts in self.module_const_values.items():
+            for const_name, const_value in consts.items():
+                existing = flat.get(const_name)
+                if existing is not None and existing != const_value:
+                    raise ValueError(
+                        f"Imported const '{const_name}' is ambiguous between modules "
+                        f"'{owners[const_name]}' and '{module_name}'"
+                    )
+                flat[const_name] = const_value
+                owners[const_name] = module_name
+        return flat
 
     def _resolve_module_consts(
         self,
@@ -387,6 +408,19 @@ class ScriptCompiler:
                 lx, ly, lz = left.value
                 rx, ry, rz = right.value
                 return ConstValue("float", lx * rx + ly * ry + lz * rz)
+            if expr.op == "^":
+                if left.type_name != "cvector" or right.type_name != "cvector":
+                    raise ValueError("Const operator '^' expects vector operands")
+                lx, ly, lz = left.value
+                rx, ry, rz = right.value
+                return ConstValue(
+                    "cvector",
+                    (
+                        ly * rz - lz * ry,
+                        lz * rx - lx * rz,
+                        lx * ry - ly * rx,
+                    ),
+                )
             if expr.op in {"+", "-", "*", "/"}:
                 if left.type_name == "cvector" or right.type_name == "cvector":
                     return self._eval_vector_const_binary(expr.op, left, right)
@@ -656,18 +690,14 @@ class ScriptCompiler:
 
     def _compile_task_functions(self) -> None:
         for runtime in self.task_runtimes:
-            for symbol in runtime.super_symbols.values():
-                call_mode = "event" if symbol.name in EVENT_METHODS else "internal"
-                self._compile_function(
-                    symbol,
-                    call_mode=call_mode,
-                    task_var_map=runtime.var_slots,
-                    scope_const_map=runtime.const_values,
-                    module_var_map={},
-                    module_qualified_var_maps=self.module_var_slots,
-                    method_symbols=runtime.method_symbols,
-                    super_symbols={},
-                )
+            super_prefix = f"task_{runtime.task_id}_super" if self.has_dynamic_tasks else "base"
+            self._compile_task_symbol_group(
+                task_name=runtime.base_effective_task.name,
+                symbol_group=runtime.super_symbols,
+                prefix=super_prefix,
+                task_var_map=runtime.var_slots,
+                scope_const_map=runtime.const_values,
+            )
             for symbol in runtime.method_symbols.values():
                 call_mode = "event" if symbol.name in EVENT_METHODS else "internal"
                 self._compile_function(
@@ -680,6 +710,44 @@ class ScriptCompiler:
                     method_symbols=runtime.method_symbols,
                     super_symbols=runtime.super_symbols,
                 )
+
+    def _compile_task_symbol_group(
+        self,
+        task_name: str,
+        symbol_group: dict[str, FunctionSymbol],
+        prefix: str,
+        task_var_map: dict[str, VarLocation],
+        scope_const_map: dict[str, ConstValue],
+    ) -> None:
+        if not symbol_group:
+            return
+
+        base_task = self.named_tasks.get(task_name)
+        ancestor_symbols: dict[str, FunctionSymbol] = {}
+        if base_task is not None and base_task.base_name is not None:
+            ancestor_effective = self._build_base_effective_task_def(task_name)
+            ancestor_prefix = f"{prefix}_super"
+            ancestor_symbols = self._build_task_symbols(ancestor_effective, ancestor_prefix)
+            self._compile_task_symbol_group(
+                task_name=ancestor_effective.name,
+                symbol_group=ancestor_symbols,
+                prefix=ancestor_prefix,
+                task_var_map=task_var_map,
+                scope_const_map=scope_const_map,
+            )
+
+        for symbol in symbol_group.values():
+            call_mode = "event" if symbol.name in EVENT_METHODS else "internal"
+            self._compile_function(
+                symbol,
+                call_mode=call_mode,
+                task_var_map=task_var_map,
+                scope_const_map=scope_const_map,
+                module_var_map={},
+                module_qualified_var_maps=self.module_var_slots,
+                method_symbols=symbol_group,
+                super_symbols=ancestor_symbols,
+            )
 
     def _compile_module_functions(self) -> None:
         for module in self.imported_modules.values():

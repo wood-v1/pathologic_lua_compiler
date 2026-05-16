@@ -16,6 +16,11 @@ maintask ArithmeticOps do
       native.Trace("OK: float arithmetic and comparisons")
     end
 
+    local root: float = sqrt(9.0)
+    if root == 3.0 then
+      native.Trace("OK: sqrt")
+    end
+
     return
   end
 end
