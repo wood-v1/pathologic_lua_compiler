@@ -20,9 +20,14 @@ def compile_lua_source(
     source_path: Path,
     out_dir: Path,
     assembler_api: AssemblerApi,
+    task_runtime_mode: str = "simple",
 ) -> tuple[Path, Path]:
     program = parse_program_text(source)
-    script, instructions, label_addr = compile_program(program, source_path.resolve())
+    script, instructions, label_addr = compile_program(
+        program,
+        source_path.resolve(),
+        task_runtime_mode=task_runtime_mode,
+    )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     asm_path = out_dir / f"{source_path.stem}.compiled.asm"
@@ -38,6 +43,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Compile a narrow Pathologic Lua DSL directly to ASM and BIN")
     parser.add_argument("input", help="Input .lua DSL file")
     parser.add_argument("-o", "--output-dir", default=None, help="Output directory")
+    parser.add_argument(
+        "--task-runtime",
+        choices=("simple", "multi"),
+        default="simple",
+        help=(
+            "Task runtime model to target. "
+            "'multi' is scaffolded for future multi-GTASK lowering and currently aliases 'simple'."
+        ),
+    )
     parser.add_argument(
         "--pathologic-re",
         default=None,
@@ -57,7 +71,13 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         pathologic_re_root = discover_pathologic_re_root(args.pathologic_re)
         assembler_api = load_assembler_api(pathologic_re_root)
-        asm_path, bin_path = compile_lua_source(source, input_path, out_dir, assembler_api)
+        asm_path, bin_path = compile_lua_source(
+            source,
+            input_path,
+            out_dir,
+            assembler_api,
+            task_runtime_mode=args.task_runtime,
+        )
     except (FileNotFoundError, ImportError, SyntaxError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

@@ -64,8 +64,11 @@ class FunctionCompileContext:
         self.super_symbols = super_symbols or {}
         self.global_symbols = global_symbols or {}
         self.locals = self._collect_locals(symbol.body)
+        self.hidden_local_types: list[str] = []
+        if owner.task_runtime_mode == "multi" and call_mode == "internal":
+            self.hidden_local_types.extend(type_name for _, _, type_name in self.locals)
         self.local_decl_locations = {
-            decl_key: VarLocation("local", index, type_name)
+            decl_key: VarLocation("local", len(self.hidden_local_types) + index, type_name)
             for index, (decl_key, _, type_name) in enumerate(self.locals)
         }
         self.local_scope_stack: list[dict[str, VarLocation]] = [{}]
@@ -79,7 +82,7 @@ class FunctionCompileContext:
         else:
             self.has_return_slot = symbol.return_type != "void"
 
-        self.frame_size = (1 if self.has_return_slot else 0) + len(symbol.params) + len(self.locals)
+        self.frame_size = (1 if self.has_return_slot else 0) + len(symbol.params) + len(self.hidden_local_types) + len(self.locals)
 
     def _build_scope_const_map(self) -> dict[str, ConstValue]:
         if self.symbol.kind.startswith("module_function:"):
@@ -91,8 +94,8 @@ class FunctionCompileContext:
         self.asm.mark(self.symbol.label)
         if self.call_mode == "event" and self.symbol.params and not self.locals:
             self.asm.emit("PushEmpty()")
-        if self.locals:
-            local_types = ", ".join(type_name for _, _, type_name in self.locals)
+        if self.hidden_local_types or self.locals:
+            local_types = ", ".join([*self.hidden_local_types, *(type_name for _, _, type_name in self.locals)])
             self.asm.emit(f"PushEmpty({local_types})")
 
         for stmt in self.symbol.body:
@@ -102,7 +105,7 @@ class FunctionCompileContext:
             raise ValueError(f"Function {self.symbol.name} ended with unbalanced temp stack: {self.temp_depth}")
 
         if self.symbol.return_type == "void" or self.call_mode == "event":
-            self.asm.emit(f"Return(); Pop({len(self.locals)})")
+            self.asm.emit(f"Return(); Pop({len(self.hidden_local_types) + len(self.locals)})")
 
     def compile_stmt(self, stmt: Stmt) -> None:
         if isinstance(stmt, LocalDecl):
@@ -197,8 +200,9 @@ class FunctionCompileContext:
         raise ValueError(f"Unsupported statement: {stmt!r}")
 
     def compile_return(self, stmt: ReturnStmt) -> None:
+        local_pop_count = len(self.hidden_local_types) + len(self.locals)
         if stmt.value is None:
-            self.asm.emit(f"Return(); Pop({len(self.locals)})")
+            self.asm.emit(f"Return(); Pop({local_pop_count})")
             return
 
         if not self.has_return_slot:
@@ -212,13 +216,23 @@ class FunctionCompileContext:
         direct_literal = self.try_render_inline_value(stmt.value, preferred_type=self.symbol.return_type)
         if direct_literal is not None:
             self.asm.emit(f"{return_ref} = {direct_literal}")
-            self.asm.emit(f"Return(); Pop({len(self.locals)})")
+            self.asm.emit(f"Return(); Pop({local_pop_count})")
             return
 
-        direct_ref = self.try_direct_ref(stmt.value)
-        if direct_ref is not None:
-            self.emit_move(return_ref, direct_ref[0])
-            self.asm.emit(f"Return(); Pop({len(self.locals)})")
+        direct_location = self.try_direct_location(stmt.value)
+        if direct_location is not None:
+            if direct_location.kind == "global":
+                self.push_var(direct_location)
+                return_ref = self.ref_for_frame_index(0)
+                self.emit_move(return_ref, "Stack[-1]")
+                self.asm.emit("Pop(1)")
+                self.temp_depth -= 1
+                self.asm.emit(f"Return(); Pop({local_pop_count})")
+                return
+
+            direct_ref = self.ref_for_location(direct_location)
+            self.emit_move(return_ref, direct_ref)
+            self.asm.emit(f"Return(); Pop({local_pop_count})")
             return
 
         self.compile_expr(stmt.value)
@@ -226,7 +240,7 @@ class FunctionCompileContext:
         self.emit_move(return_ref, "Stack[-1]")
         self.asm.emit("Pop(1)")
         self.temp_depth -= 1
-        self.asm.emit(f"Return(); Pop({len(self.locals)})")
+        self.asm.emit(f"Return(); Pop({local_pop_count})")
 
     def compile_continue(self) -> None:
         if not self.loop_continue_labels:
@@ -329,41 +343,80 @@ class FunctionCompileContext:
         if context is None:
             context = f"assignment to '{self.describe_location(location)}'"
         self.ensure_null_assignment_allowed(location.type_name, expr, context=context)
+        if self.try_emit_materialized_call_assignment(location, expr):
+            self._update_definitely_null_state_after_assignment(location, expr)
+            return
         if self.try_emit_direct_assignment(location, expr):
             self._update_definitely_null_state_after_assignment(location, expr)
             return
         if is_initialization and self.try_emit_materialized_init_assignment(location, expr):
             self._update_definitely_null_state_after_assignment(location, expr)
             return
-        target_ref = self.ref_for_location_with_extra(location, 1)
         self.compile_expr(expr)
-        self.emit_move(target_ref, "Stack[-1]")
-        self.asm.emit("Pop(1)")
-        self.temp_depth -= 1
+        self.emit_store_from_stack_top(location, pop_count=1)
         self._update_definitely_null_state_after_assignment(location, expr)
 
     def try_emit_materialized_init_assignment(self, location: VarLocation, expr: Expr) -> bool:
-        expr_type = self.infer_expr_type(expr)
-        if location.type_name == "float":
-            component_target = self.try_resolve_vector_component_target(expr)
-            if component_target is None or expr_type != "float":
-                return False
-            self.asm.emit(f"{self.ref_for_location(location)} = (float) 0")
-            self.compile_expr(expr)
-            target_ref = self.ref_for_location(location)
-            self.asm.emit(f"{target_ref} = {target_ref} + Stack[-1]; Pop(1);")
-            self.temp_depth -= 1
-            return True
-
-        if location.type_name == "cvector" and expr_type == "cvector" and not isinstance(expr, VectorLit):
-            self.asm.emit(f"{self.ref_for_location(location)} = CVector(0, 0, 0)")
-            self.compile_expr(expr)
-            target_ref = self.ref_for_location(location)
-            self.asm.emit(f"{target_ref} = {target_ref} + Stack[-1]; Pop(1);")
-            self.temp_depth -= 1
-            return True
-
         return False
+
+    def try_emit_materialized_call_assignment(self, location: VarLocation, expr: Expr) -> bool:
+        if location.kind not in {"local", "param"}:
+            return False
+        if isinstance(expr, Call):
+            target = self.resolve_call_target(expr.callee)
+            if target.kind != "internal" or target.return_type == "void":
+                return False
+            self.emit_materialized_internal_call_assignment(location, target, expr.args)
+            self.forget_definitely_null_from_args(expr.args)
+            return True
+        return False
+
+    def emit_materialized_internal_call_assignment(
+        self,
+        location: VarLocation,
+        target: CallTarget,
+        args: list[Expr],
+    ) -> None:
+        if target.label is None:
+            raise ValueError(f"Internal call target {target.name} has no label")
+        if len(args) != len(target.params):
+            raise ValueError(f"{target.name} expects {len(target.params)} args, got {len(args)}")
+        if target.return_type == "void":
+            raise ValueError(f"Materialized call assignment requires non-void target {target.name}")
+
+        slot_types: list[str] = [target.return_type]
+        slot_types.extend(param_type for _, param_type in target.params)
+        self.asm.emit(f"PushEmpty({', '.join(slot_types)})")
+        self.temp_depth += len(slot_types)
+
+        for arg_index, arg_expr in enumerate(args):
+            target_offset = len(target.params) - arg_index
+            target_ref = f"Stack[-{target_offset}]"
+            target_type = target.params[arg_index][1]
+            self.ensure_null_assignment_allowed(target_type, arg_expr, context=f"argument {arg_index + 1} of {target.name}")
+            direct_literal = self.try_render_inline_value(arg_expr, preferred_type=target_type)
+            if direct_literal is not None:
+                self.asm.emit(f"{target_ref} = {direct_literal}")
+                continue
+
+            direct_location = self.try_direct_location(arg_expr)
+            if direct_location is not None:
+                direct_ref = self.ref_for_location(direct_location)
+                self.emit_move(target_ref, direct_ref)
+                continue
+
+            self.compile_expr(arg_expr)
+            value_target_ref = f"Stack[-{target_offset + 1}]"
+            self.emit_move(value_target_ref, "Stack[-1]")
+            self.asm.emit("Pop(1)")
+            self.temp_depth -= 1
+
+        self.asm.emit(f"Call2 {{{target.label}}}")
+        source_ref = f"Stack[-{len(slot_types)}]"
+        target_ref = self.ref_for_location(location)
+        self.emit_move(target_ref, source_ref)
+        self.asm.emit(f"Pop({len(slot_types)})")
+        self.temp_depth -= len(slot_types)
 
     def compile_assign_to_vector_component(self, location: VarLocation, component_index: int, expr: Expr) -> None:
         expr_type = self.infer_expr_type(expr)
@@ -475,6 +528,13 @@ class FunctionCompileContext:
                 self.asm.emit(f"{top_ref} = -{top_ref}; Pop(0);")
                 return self.infer_expr_type(expr)
             if expr.op in {"not", "!"}:
+                direct_location = self.try_direct_location(expr.operand)
+                if direct_location is not None:
+                    direct_ref = self.ref_for_location(direct_location)
+                    if direct_location.kind != "global":
+                        self.asm.emit(f"Pop(0); Push((bool) {direct_ref} == 0)")
+                        self.temp_depth += 1
+                        return "bool"
                 self.compile_expr(expr.operand)
                 self.asm.emit("Pop(1); Push((bool) Stack[-1] == 0)")
                 return "bool"
@@ -500,6 +560,16 @@ class FunctionCompileContext:
                     raise ValueError(
                         f"Cannot compare null with non-object type '{self.infer_expr_type(non_null_side)}' in function {self.symbol.name}"
                     )
+                direct_location = self.try_direct_location(non_null_side)
+                if direct_location is not None:
+                    direct_ref = self.ref_for_location(direct_location)
+                    if self.is_regular_stack_ref(direct_ref):
+                        if expr.op == "==":
+                            self.asm.emit(f"Pop(0); PushNull((bool) {direct_ref} == 0)")
+                        else:
+                            self.asm.emit(f"Pop(0); Push(( {direct_ref} != 0 )")
+                        self.temp_depth += 1
+                        return "bool"
                 self.compile_expr(non_null_side)
                 if expr.op == "==":
                     self.asm.emit("Pop(1); PushNull((bool) Stack[-1] == 0)")
@@ -608,9 +678,8 @@ class FunctionCompileContext:
             arg_refs = self.resolve_positional_arg_refs(arg_specs, push_count)
             self.owner._intern_import(target.name, len(arg_refs))
             self.asm.emit(f"@ {target.name}({', '.join(arg_refs)})")
-            if push_count:
-                self.asm.emit(f"Pop({push_count})")
-                self.temp_depth -= push_count
+            self.asm.emit(f"Pop({push_count})")
+            self.temp_depth -= push_count
             return "void"
 
         if target.kind == "object":
@@ -641,6 +710,12 @@ class FunctionCompileContext:
                 if obj_location.kind in {"task", "module"}:
                     obj_var = obj_location.index
                     is_task_object = True
+                elif obj_location.kind == "global":
+                    self.push_var(obj_location)
+                    push_count += 1
+                    object_push_order = push_count
+                    obj_var = None
+                    is_task_object = False
                 else:
                     obj_var = None
                     is_task_object = False
@@ -653,11 +728,11 @@ class FunctionCompileContext:
             arg_specs, arg_push_count = self.compile_positional_arg_specs(args, start_push_order=push_count)
             push_count = arg_push_count
             arg_refs = self.resolve_positional_arg_refs(arg_specs, push_count)
-            if obj_location is not None and not is_task_object:
+            if object_push_order is not None:
+                obj_var = push_count - object_push_order + 1
+            elif obj_location is not None and not is_task_object:
                 obj_ref = self.ref_for_location(obj_location)
                 obj_var = self._var_number_from_ref(obj_ref)
-            elif object_push_order is not None:
-                obj_var = push_count - object_push_order + 1
             if obj_var is None:
                 raise ValueError("Object method calls currently require stack-addressable objects")
             self.owner._intern_string("A", target.name)
@@ -669,15 +744,107 @@ class FunctionCompileContext:
                 self.temp_depth -= push_count
             return "void"
 
+        if target.kind == "global":
+            return self.emit_global_call(target, args, expect_result)
+
         return self.emit_internal_call(target, args, expect_result)
 
     def emit_run_call(self, expr: RunCall, expect_result: bool) -> str:
         runtime, target = self.owner.build_run_call_target(expr.task_name)
-        if self.owner.active_task_location is not None:
-            self.asm.emit(
-                f"{self.ref_for_location(self.owner.active_task_location)} = (int) {runtime.task_id}"
-            )
-        return self.emit_internal_call(target, expr.args, expect_result)
+        if self.owner.task_runtime_mode != "multi":
+            if self.owner.active_task_location is not None:
+                self.emit_store_inline(self.owner.active_task_location, f"(int) {runtime.task_id}")
+            return self.emit_internal_call(target, expr.args, expect_result)
+
+        if target.label is None:
+            raise ValueError(f"Run target {target.name} has no label")
+        if len(expr.args) != len(target.params):
+            raise ValueError(f"{target.name} expects {len(target.params)} args, got {len(expr.args)}")
+
+        slot_types: list[str] = []
+        if target.return_type != "void":
+            slot_types.append(target.return_type)
+        slot_types.extend(param_type for _, param_type in target.params)
+        used_scope_marker = False
+
+        if slot_types:
+            self.asm.emit(f"PushEmpty({', '.join(slot_types)})")
+            self.temp_depth += len(slot_types)
+        elif not expr.args:
+            self.asm.emit("PushEmpty()")
+            self.temp_depth += 1
+            used_scope_marker = True
+
+        for arg_index, arg_expr in enumerate(expr.args):
+            target_offset = len(target.params) - arg_index
+            target_ref = f"Stack[-{target_offset}]"
+            target_type = target.params[arg_index][1]
+            self.ensure_null_assignment_allowed(target_type, arg_expr, context=f"argument {arg_index + 1} of {target.name}")
+            direct_literal = self.try_render_inline_value(arg_expr, preferred_type=target_type)
+            if direct_literal is not None:
+                self.asm.emit(f"{target_ref} = {direct_literal}")
+                continue
+
+            direct_location = self.try_direct_location(arg_expr)
+            if direct_location is not None:
+                direct_ref = self.ref_for_location(direct_location)
+                self.emit_move(target_ref, direct_ref)
+                continue
+
+            self.compile_expr(arg_expr)
+            value_target_ref = f"Stack[-{target_offset + 1}]"
+            self.emit_move(value_target_ref, "Stack[-1]")
+            self.asm.emit("Pop(1)")
+            self.temp_depth -= 1
+
+        task_param_count = len(target.params) + (1 if target.return_type != "void" else 0)
+        task_var_count = len(runtime.var_slots)
+        self.asm.emit(f"Push(-{task_param_count}, {task_var_count}); TaskCall({runtime.task_id})")
+        self.asm.emit(f"Call2 {{{target.label}}}")
+        self.asm.emit(f"Pop(-{task_param_count}, {task_var_count}); TaskReturn")
+
+        if target.return_type == "void":
+            cleanup_depth = len(target.params) + (1 if used_scope_marker else 0)
+            if target.params or used_scope_marker:
+                self.asm.emit(f"Pop({len(target.params)})")
+            self.temp_depth -= cleanup_depth
+            return "void"
+
+        if expect_result:
+            if len(target.params) == 0:
+                self.asm.emit("Pop(0)")
+            if target.params:
+                self.asm.emit(f"Pop({len(target.params)})")
+                self.temp_depth -= len(target.params)
+            return target.return_type
+
+        total_pop = len(target.params) + 1
+        self.asm.emit(f"Pop({total_pop})")
+        self.temp_depth -= total_pop
+        return target.return_type
+
+    def emit_global_call(self, target: CallTarget, args: list[Expr], expect_result: bool) -> str:
+        internal_target = CallTarget("internal", target.name, target.label, target.params, target.return_type)
+        if self.owner.active_task_location is None or self.owner.global_prev_task_location is None:
+            return self.emit_internal_call(internal_target, args, expect_result)
+
+        main_task_id = self.owner.main_task_runtime.task_id
+
+        self.emit_copy_location(self.owner.global_prev_task_location, self.owner.active_task_location)
+        self.emit_store_inline(self.owner.active_task_location, f"(int) {main_task_id}")
+        result_type = self.emit_internal_call(internal_target, args, expect_result)
+
+        restore_done = self.owner._new_label("global_restore_done")
+        self.push_var(self.owner.active_task_location)
+        self.asm.emit(f"Push((int) {main_task_id})")
+        self.temp_depth += 1
+        self.asm.emit("Pop(2); Push((bool) Stack[-2] == Stack[-1])")
+        self.temp_depth -= 1
+        self.asm.emit(f"IF (Stack[-1] == 0) GOTO {{{restore_done}}}; Pop(1)")
+        self.temp_depth -= 1
+        self.emit_copy_location(self.owner.active_task_location, self.owner.global_prev_task_location)
+        self.asm.mark(restore_done)
+        return result_type
 
     def emit_internal_call(self, target: CallTarget, args: list[Expr], expect_result: bool) -> str:
         if target.label is None:
@@ -711,6 +878,12 @@ class FunctionCompileContext:
                 self.asm.emit(f"{target_ref} = {direct_literal}")
                 continue
 
+            direct_location = self.try_direct_location(arg_expr)
+            if direct_location is not None:
+                direct_ref = self.ref_for_location(direct_location)
+                self.emit_move(target_ref, direct_ref)
+                continue
+
             self.compile_expr(arg_expr)
             value_target_ref = f"Stack[-{target_offset + 1}]"
             self.emit_move(value_target_ref, "Stack[-1]")
@@ -727,6 +900,8 @@ class FunctionCompileContext:
             return "void"
 
         if expect_result:
+            if arg_pop == 0:
+                self.asm.emit("Pop(0)")
             if arg_pop:
                 self.asm.emit(f"Pop({arg_pop})")
                 self.temp_depth -= arg_pop
@@ -792,12 +967,15 @@ class FunctionCompileContext:
         return None
 
     def try_emit_direct_assignment(self, location: VarLocation, expr: Expr) -> bool:
-        target_ref = self.ref_for_location(location)
-
         inline_value = self.try_render_inline_value(expr, preferred_type=location.type_name)
         if inline_value is not None:
-            self.asm.emit(f"{target_ref} = {inline_value}")
+            self.emit_store_inline(location, inline_value)
             return True
+
+        if location.kind == "global":
+            return False
+
+        target_ref = self.ref_for_location(location)
 
         if isinstance(expr, BinaryOp) and expr.op in {"+", "-", "*", "/", "|", "==", "!=", ">", "<", ">=", "<="}:
             self.infer_expr_type(expr)
@@ -834,6 +1012,8 @@ class FunctionCompileContext:
         if isinstance(expr, BoolLit):
             return f"(bool) {1 if expr.value else 0}"
         if isinstance(expr, NullLit):
+            if preferred_type == "object":
+                return "0"
             return "(int) 0"
         if isinstance(expr, VectorLit):
             return f"CVector({self._format_vector_component(expr.x)}, {self._format_vector_component(expr.y)}, {self._format_vector_component(expr.z)})"
@@ -974,6 +1154,8 @@ class FunctionCompileContext:
     def ref_for_location_with_extra(self, location: VarLocation, extra_temps: int) -> str:
         if location.kind in {"task", "module"}:
             return f"Stack[{location.index} + Tasks[-1].StackPointer]"
+        if location.kind == "global":
+            return f"GlobalVars[{location.index}]"
 
         if location.kind == "param":
             base_index = (1 if self.has_return_slot else 0) + location.index
@@ -1001,9 +1183,39 @@ class FunctionCompileContext:
     def push_var(self, location: VarLocation) -> None:
         if location.kind in {"task", "module"}:
             self.asm.emit(f"Push( Stack[{location.index} + Tasks[-1].StackPointer] )")
+        elif location.kind == "global":
+            self.asm.emit(f"Push(GlobalVars[{location.index}])")
         else:
             self.asm.emit(f"Push( {self.ref_for_location(location)} )")
         self.temp_depth += 1
+
+    def emit_store_inline(self, location: VarLocation, inline_value: str) -> None:
+        if location.kind == "global":
+            self.asm.emit(f"Push({inline_value})")
+            self.temp_depth += 1
+            self.asm.emit(f"GlobalVars[{location.index}] = Stack[-1]; Pop(1)")
+            self.temp_depth -= 1
+            return
+        self.asm.emit(f"{self.ref_for_location(location)} = {inline_value}")
+
+    def emit_store_from_stack_top(self, location: VarLocation, pop_count: int) -> None:
+        if location.kind == "global":
+            self.asm.emit(f"GlobalVars[{location.index}] = Stack[-1]; Pop({pop_count})")
+            self.temp_depth -= pop_count
+            return
+        # temp_depth already includes the source value currently sitting at the
+        # top of the stack, so regular local/param refs must be resolved in the
+        # current stack state. Adding another synthetic temp here shifts the
+        # target by one slot and can store into the wrong local.
+        target_ref = self.ref_for_location(location)
+        self.emit_move(target_ref, "Stack[-1]")
+        if pop_count:
+            self.asm.emit(f"Pop({pop_count})")
+            self.temp_depth -= pop_count
+
+    def emit_copy_location(self, dest: VarLocation, src: VarLocation) -> None:
+        self.push_var(src)
+        self.emit_store_from_stack_top(dest, pop_count=1)
 
     def resolve_call_target(self, callee: Expr) -> CallTarget:
         if isinstance(callee, Name):
@@ -1041,7 +1253,7 @@ class FunctionCompileContext:
                 if global_symbol is None:
                     raise ValueError(f"Unknown global method {callee.name}")
                 return CallTarget(
-                    "internal",
+                    "global",
                     callee.name,
                     global_symbol.label,
                     global_symbol.params,
@@ -1437,7 +1649,7 @@ class FunctionCompileContext:
             for name, task_location in self.task_var_map.items():
                 if task_location == location:
                     return name
-        if location.kind == "module":
+        if location.kind in {"module", "global"}:
             for name, module_location in self.module_var_map.items():
                 if module_location == location:
                     return name

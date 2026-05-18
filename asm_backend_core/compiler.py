@@ -53,14 +53,20 @@ class TaskRuntimeInfo:
 
 class ScriptCompiler:
     ACTIVE_TASK_SLOT_NAME = "__active_task_id"
+    GLOBAL_PREV_TASK_SLOT_NAME = "__global_prev_task_id"
     MODULE_INIT_LABEL = "__module_init"
+    TASK_RUNTIME_MODES = {"simple", "multi"}
 
-    def __init__(self, program: Program, source_path: Path):
+    def __init__(self, program: Program, source_path: Path, task_runtime_mode: str = "simple"):
         if program.task is None:
             raise ValueError("Entry file must define a maintask")
+        if task_runtime_mode not in self.TASK_RUNTIME_MODES:
+            supported = ", ".join(sorted(self.TASK_RUNTIME_MODES))
+            raise ValueError(f"Unknown task runtime mode '{task_runtime_mode}'; supported modes: {supported}")
 
         self.program = program
         self.source_path = source_path
+        self.task_runtime_mode = task_runtime_mode
         self.asm = AsmBuilder()
         self.imported_modules = gather_imported_modules(program.imports, source_path)
         self.imported_tasks = gather_imported_tasks(program.imports, source_path)
@@ -73,6 +79,10 @@ class ScriptCompiler:
         self.task_order = self._discover_runnable_task_names()
         self.has_dynamic_tasks = len(self.task_order) > 1
         self.empty_task = TaskDef(name="", base_name=None, vars=[], consts=[], functions=[])
+        # The multi-runtime flag is threaded through the compiler now so we can
+        # introduce faithful multi-GTASK lowering incrementally without
+        # destabilizing the current single-task backend. Until that work lands,
+        # both modes share the existing lowering path.
 
         self._validate_reserved_task_names()
 
@@ -86,10 +96,18 @@ class ScriptCompiler:
         self.module_const_values = self._build_module_const_values()
         self.imported_const_values = self._build_imported_const_value_map()
         self.named_task_const_values = self._build_named_task_const_values()
-        self.task_vars, self.task_runtimes, self.module_var_slots = self._build_runtime_state()
+        self.task_vars, self.task_runtimes, self.module_var_slots, self.global_vars = self._build_runtime_state()
         self.task_runtime_by_name = {runtime.name: runtime for runtime in self.task_runtimes}
         self.main_task_runtime = self.task_runtime_by_name[self.main_task.name]
-        self.active_task_location = VarLocation("task", 0, "int") if self.has_dynamic_tasks else None
+        if not self.has_dynamic_tasks:
+            self.active_task_location = None
+            self.global_prev_task_location = None
+        elif self.task_runtime_mode == "multi":
+            self.active_task_location = VarLocation("global", 0, "int")
+            self.global_prev_task_location = VarLocation("global", 1, "int")
+        else:
+            self.active_task_location = VarLocation("task", 0, "int")
+            self.global_prev_task_location = VarLocation("task", 1, "int")
         self.event_signatures, self.event_wrapper_labels = self._build_event_wrappers()
 
     def compile(self) -> tuple[AsmScript, list[tuple[int, str]]]:
@@ -101,6 +119,11 @@ class ScriptCompiler:
         return self.build_script_header(), self.asm.render()
 
     def build_script_header(self) -> AsmScript:
+        if self.task_runtime_mode == "multi":
+            return self._build_multi_task_script_header()
+        return self._build_simple_script_header()
+
+    def _build_simple_script_header(self) -> AsmScript:
         run_op_label = "main"
         init_symbol = self.main_task_runtime.method_symbols.get("init")
         if init_symbol is not None and not self.has_dynamic_tasks and not self._build_module_init_body():
@@ -133,7 +156,56 @@ class ScriptCompiler:
                     events=tuple(events),
                 ),
             ),
+            global_vars=tuple(),
         )
+
+    def _build_multi_task_script_header(self) -> AsmScript:
+        run_op_label = "main"
+        tasks: list[TaskInfo] = []
+        # Multi-GTASK scripts already expose event handlers on the concrete
+        # GTASK entries. Adding script-level root event wrappers on top of that
+        # makes blocking native calls (for example FollowPath) re-enter through
+        # a second, manually-dispatched event surface with a different stack
+        # contract. Keep root events out of the multi header and let the engine
+        # dispatch to the active GTASK directly.
+        root_events: list[TaskEvent] = []
+
+        for runtime in self.task_runtimes:
+            init_symbol = runtime.method_symbols.get("init")
+            params = 0
+            if init_symbol is not None:
+                params = len(init_symbol.params)
+                if init_symbol.return_type != "void":
+                    params += 1
+            events: list[TaskEvent] = []
+            for name, event_id in EVENT_METHODS.items():
+                symbol = runtime.method_symbols.get(name)
+                if symbol is None:
+                    continue
+                event_types = tuple(param_type for _, param_type in symbol.params)
+                events.append(TaskEvent(event_id, symbol.label, event_types))
+
+            task_vars = self._build_multi_task_header_vars(runtime.name)
+            tasks.append(
+                TaskInfo(
+                    vars=task_vars,
+                    params=params,
+                    events=tuple(events),
+                )
+            )
+
+        return AsmScript(
+            strings=tuple(self.string_pool),
+            imports=tuple(self.import_table),
+            run_op_label=run_op_label,
+            run_task=self.main_task_runtime.task_id,
+            tasks=tuple(tasks),
+            global_vars=tuple(type_name for _, type_name in self.global_vars),
+            root_events=tuple(root_events),
+        )
+
+    def _build_multi_task_header_vars(self, task_name: str) -> tuple[str, ...]:
+        return tuple(self._canonical_type_name(type_name) for _, type_name in self._build_effective_task_vars(task_name))
 
     def get_task_runtime(self, task_name: str) -> TaskRuntimeInfo:
         runtime = self.task_runtime_by_name.get(task_name)
@@ -155,6 +227,10 @@ class ScriptCompiler:
                     raise ValueError(
                         f"Task var name '{self.ACTIVE_TASK_SLOT_NAME}' is reserved for the task runtime state"
                     )
+                if var.name == self.GLOBAL_PREV_TASK_SLOT_NAME:
+                    raise ValueError(
+                        f"Task var name '{self.GLOBAL_PREV_TASK_SLOT_NAME}' is reserved for global task forwarding"
+                    )
 
     def _build_module_function_map(self) -> dict[str, FunctionDef]:
         out: dict[str, FunctionDef] = {}
@@ -175,7 +251,45 @@ class ScriptCompiler:
             seen.add(task_name)
             discovered.append(task_name)
 
+        if self.task_runtime_mode == "multi":
+            return self._reorder_multi_task_names(discovered)
         return discovered
+
+    def _reorder_multi_task_names(self, discovered: list[str]) -> list[str]:
+        discovery_index = {name: index for index, name in enumerate(discovered)}
+
+        def sort_key(task_name: str) -> tuple[int, int, int]:
+            effective_task = self._build_effective_task_def(task_name)
+            fn_map = {fn.name: fn for fn in effective_task.functions}
+            init_fn = fn_map.get("init")
+            init_params = len(init_fn.params) if init_fn is not None else 0
+            init_returns_value = init_fn is not None and self._canonical_type_name(init_fn.return_type) != "void"
+            has_events = any(name in fn_map for name in EVENT_METHODS)
+            has_dialog_reply = "OnDialogReply" in fn_map
+            is_main = task_name == self.main_task.name
+            is_death_like = "OnUnload" in fn_map or task_name.lower().endswith("death")
+
+            if has_dialog_reply:
+                category = 0
+            elif not is_main and init_returns_value and has_events:
+                category = 1
+            elif is_main:
+                category = 2
+            elif not is_main and not init_returns_value and init_params == 0 and has_events:
+                category = 3
+            elif not is_main and not init_returns_value and has_events and not is_death_like:
+                category = 4
+            elif not is_main and init_returns_value and not has_events:
+                category = 5
+            elif is_death_like:
+                category = 6
+            else:
+                category = 7
+
+            secondary = init_params if category == 1 else discovery_index[task_name]
+            return category, secondary, discovery_index[task_name]
+
+        return sorted(discovered, key=sort_key)
 
     def _collect_referenced_run_targets(self) -> list[str]:
         out: list[str] = []
@@ -503,7 +617,16 @@ class ScriptCompiler:
             return 2
         return None
 
-    def _build_runtime_state(self) -> tuple[list[tuple[str, str]], list[TaskRuntimeInfo], dict[str, dict[str, VarLocation]]]:
+    def _build_runtime_state(
+        self,
+    ) -> tuple[list[tuple[str, str]], list[TaskRuntimeInfo], dict[str, dict[str, VarLocation]], list[tuple[str, str]]]:
+        if self.task_runtime_mode == "multi":
+            return self._build_multi_runtime_state()
+        return self._build_simple_runtime_state()
+
+    def _build_simple_runtime_state(
+        self,
+    ) -> tuple[list[tuple[str, str]], list[TaskRuntimeInfo], dict[str, dict[str, VarLocation]], list[tuple[str, str]]]:
         task_vars: list[tuple[str, str]] = []
         runtimes: list[TaskRuntimeInfo] = []
         module_var_slots: dict[str, dict[str, VarLocation]] = {}
@@ -511,7 +634,8 @@ class ScriptCompiler:
 
         if self.has_dynamic_tasks:
             task_vars.append((self.ACTIVE_TASK_SLOT_NAME, "int"))
-            next_slot = 1
+            task_vars.append((self.GLOBAL_PREV_TASK_SLOT_NAME, "int"))
+            next_slot = 2
 
         for module in self.imported_modules.values():
             slots: dict[str, VarLocation] = {}
@@ -548,7 +672,58 @@ class ScriptCompiler:
                 )
             )
 
-        return task_vars, runtimes, module_var_slots
+        return task_vars, runtimes, module_var_slots, []
+
+    def _build_multi_runtime_state(
+        self,
+    ) -> tuple[list[tuple[str, str]], list[TaskRuntimeInfo], dict[str, dict[str, VarLocation]], list[tuple[str, str]]]:
+        task_vars: list[tuple[str, str]] = []
+        global_vars: list[tuple[str, str]] = []
+        runtimes: list[TaskRuntimeInfo] = []
+        module_var_slots: dict[str, dict[str, VarLocation]] = {}
+        next_shared_slot = 0
+
+        if self.has_dynamic_tasks:
+            global_vars.append((self.ACTIVE_TASK_SLOT_NAME, "int"))
+            global_vars.append((self.GLOBAL_PREV_TASK_SLOT_NAME, "int"))
+            next_shared_slot = 2
+
+        for module in self.imported_modules.values():
+            slots: dict[str, VarLocation] = {}
+            for var in module.vars:
+                canonical_type = self._canonical_type_name(var.type_name)
+                slots[var.name] = VarLocation("global", next_shared_slot, canonical_type)
+                global_vars.append((f"{module.name}.{var.name}", canonical_type))
+                next_shared_slot += 1
+            module_var_slots[module.name] = slots
+
+        for task_id, task_name in enumerate(self.task_order):
+            effective_var_names = self._build_effective_task_vars(task_name)
+            var_slots: dict[str, VarLocation] = {}
+            next_task_slot = 0
+            for name, type_name in effective_var_names:
+                canonical_type = self._canonical_type_name(type_name)
+                var_slots[name] = VarLocation("task", next_task_slot, canonical_type)
+                next_task_slot += 1
+
+            effective_task = self._build_effective_task_def(task_name)
+            base_effective_task = self._build_base_effective_task_def(task_name)
+            effective_prefix = f"task_{task_id}" if self.has_dynamic_tasks else "task"
+            super_prefix = f"task_{task_id}_super" if self.has_dynamic_tasks else "base"
+            runtimes.append(
+                TaskRuntimeInfo(
+                    name=task_name,
+                    task_id=task_id,
+                    effective_task=effective_task,
+                    base_effective_task=base_effective_task,
+                    var_slots=var_slots,
+                    const_values=self.named_task_const_values[task_name],
+                    method_symbols=self._build_task_symbols(effective_task, effective_prefix),
+                    super_symbols=self._build_task_symbols(base_effective_task, super_prefix),
+                )
+            )
+
+        return task_vars, runtimes, module_var_slots, global_vars
 
     def _build_module_init_body(self) -> list[Stmt]:
         body: list[Stmt] = []
@@ -684,7 +859,7 @@ class ScriptCompiler:
         if self._build_module_init_body():
             self.asm.emit(f"Call2 {{{self.MODULE_INIT_LABEL}}}")
         if self.active_task_location is not None:
-            self.asm.emit(f"{self.ref_for_location(self.active_task_location)} = (int) {self.main_task_runtime.task_id}")
+            self._emit_store_inline(self.active_task_location, f"(int) {self.main_task_runtime.task_id}")
         self.asm.emit(f"Call2 {{{init_symbol.label}}}")
         self.asm.emit("Return(); Pop(0)")
 
@@ -697,6 +872,7 @@ class ScriptCompiler:
                 prefix=super_prefix,
                 task_var_map=runtime.var_slots,
                 scope_const_map=runtime.const_values,
+                dynamic_method_symbols=runtime.method_symbols,
             )
             for symbol in runtime.method_symbols.values():
                 call_mode = "event" if symbol.name in EVENT_METHODS else "internal"
@@ -718,6 +894,7 @@ class ScriptCompiler:
         prefix: str,
         task_var_map: dict[str, VarLocation],
         scope_const_map: dict[str, ConstValue],
+        dynamic_method_symbols: dict[str, FunctionSymbol],
     ) -> None:
         if not symbol_group:
             return
@@ -734,6 +911,7 @@ class ScriptCompiler:
                 prefix=ancestor_prefix,
                 task_var_map=task_var_map,
                 scope_const_map=scope_const_map,
+                dynamic_method_symbols=dynamic_method_symbols,
             )
 
         for symbol in symbol_group.values():
@@ -745,7 +923,11 @@ class ScriptCompiler:
                 scope_const_map=scope_const_map,
                 module_var_map={},
                 module_qualified_var_maps=self.module_var_slots,
-                method_symbols=symbol_group,
+                # Base task methods still need virtual self-dispatch to the
+                # effective runtime overrides for the concrete task. For
+                # example, TWanderBase.init() must resolve GetCircleRadius() to
+                # TMob.GetCircleRadius() when compiling the TMob runtime.
+                method_symbols=dynamic_method_symbols,
                 super_symbols=ancestor_symbols,
             )
 
@@ -831,7 +1013,7 @@ class ScriptCompiler:
                     continue
                 match_label = self._new_label(f"{event_name}_match")
                 next_label = self._new_label(f"{event_name}_next")
-                self.asm.emit(f"Push( {self.ref_for_location(self.active_task_location)} )")
+                self._emit_push_location(self.active_task_location)
                 self.asm.emit(
                     f"IF (Stack[-1] == {runtime.task_id}) "
                     f"GOTO {{{match_label}}}; Pop(1)"
@@ -889,9 +1071,30 @@ class ScriptCompiler:
         return re.fullmatch(r"Stack\[-\d+\]", ref_text) is not None
 
     def ref_for_location(self, location: VarLocation) -> str:
-        if location.kind != "task":
-            raise ValueError(f"Unsupported top-level location kind: {location.kind}")
-        return f"Stack[{location.index} + Tasks[-1].StackPointer]"
+        if location.kind == "task":
+            return f"Stack[{location.index} + Tasks[-1].StackPointer]"
+        if location.kind == "global":
+            return f"GlobalVars[{location.index}]"
+        raise ValueError(f"Unsupported top-level location kind: {location.kind}")
+
+    def _emit_push_location(self, location: VarLocation) -> None:
+        if location.kind == "task":
+            self.asm.emit(f"Push( Stack[{location.index} + Tasks[-1].StackPointer] )")
+            return
+        if location.kind == "global":
+            self.asm.emit(f"Push(GlobalVars[{location.index}])")
+            return
+        raise ValueError(f"Unsupported top-level push location kind: {location.kind}")
+
+    def _emit_store_inline(self, location: VarLocation, inline_value: str) -> None:
+        if location.kind == "task":
+            self.asm.emit(f"{self.ref_for_location(location)} = {inline_value}")
+            return
+        if location.kind == "global":
+            self.asm.emit(f"Push({inline_value})")
+            self.asm.emit(f"GlobalVars[{location.index}] = Stack[-1]; Pop(1)")
+            return
+        raise ValueError(f"Unsupported top-level store location kind: {location.kind}")
 
     def _new_label(self, prefix: str) -> str:
         self.label_counter += 1
@@ -913,14 +1116,21 @@ class ScriptCompiler:
         return TYPE_ALIASES.get(type_name, type_name)
 
 
-def compile_program(program: Program, source_path: Path) -> tuple[AsmScript, list[tuple[int, str]], Callable[[str], int]]:
-    compiler = ScriptCompiler(program, source_path)
+def compile_program(
+    program: Program,
+    source_path: Path,
+    task_runtime_mode: str = "simple",
+) -> tuple[AsmScript, list[tuple[int, str]], Callable[[str], int]]:
+    compiler = ScriptCompiler(program, source_path, task_runtime_mode=task_runtime_mode)
     script, instructions = compiler.compile()
     return script, instructions, compiler.asm.addr
 
 
 def render_asm(script: AsmScript, instructions: list[tuple[int, str]], label_addr: Callable[[str], int]) -> str:
-    lines: list[str] = ["GlobalVarCount = 0", "", "Strings:"]
+    lines: list[str] = [f"GlobalVarCount = {len(script.global_vars)}"]
+    for index, type_name in enumerate(script.global_vars):
+        lines.append(f"\tG_VAR_{index} {type_name} ")
+    lines.extend(["", "Strings:"])
     for enc, value in script.strings:
         lines.append(f"\t{enc}:{value}")
 
@@ -942,6 +1152,13 @@ def render_asm(script: AsmScript, instructions: list[tuple[int, str]], label_add
         for event in task.events:
             lines.append(
                 f"\t\tEVENT_{event.event_id} Op = {hex(label_addr(event.op_label))} Vars = ({', '.join(event.var_types)})"
+            )
+
+    if script.root_events:
+        lines.extend(["", "Events:"])
+        for event in script.root_events:
+            lines.append(
+                f"EVENT_{event.event_id} Op = {hex(label_addr(event.op_label))} Vars = ({', '.join(event.var_types)})"
             )
 
     lines.append("")

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from .dsl_runtime import Expr, Stmt
@@ -27,6 +27,8 @@ class AsmScript:
     run_op_label: str
     run_task: int
     tasks: tuple[TaskInfo, ...]
+    global_vars: tuple[str, ...] = field(default_factory=tuple)
+    root_events: tuple[TaskEvent, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
