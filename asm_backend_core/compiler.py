@@ -55,18 +55,15 @@ class ScriptCompiler:
     ACTIVE_TASK_SLOT_NAME = "__active_task_id"
     GLOBAL_PREV_TASK_SLOT_NAME = "__global_prev_task_id"
     MODULE_INIT_LABEL = "__module_init"
-    TASK_RUNTIME_MODES = {"simple", "multi"}
+    ROOT_EVENT_ORDER = ("OnHit", "OnHit2", "OnPropertyChange", "OnDeath", "OnUnload")
+    ROOT_COMMON_EVENTS = {"OnHit", "OnHit2", "OnPropertyChange"}
 
-    def __init__(self, program: Program, source_path: Path, task_runtime_mode: str = "simple"):
+    def __init__(self, program: Program, source_path: Path):
         if program.task is None:
             raise ValueError("Entry file must define a maintask")
-        if task_runtime_mode not in self.TASK_RUNTIME_MODES:
-            supported = ", ".join(sorted(self.TASK_RUNTIME_MODES))
-            raise ValueError(f"Unknown task runtime mode '{task_runtime_mode}'; supported modes: {supported}")
 
         self.program = program
         self.source_path = source_path
-        self.task_runtime_mode = task_runtime_mode
         self.asm = AsmBuilder()
         self.imported_modules = gather_imported_modules(program.imports, source_path)
         self.imported_tasks = gather_imported_tasks(program.imports, source_path)
@@ -79,10 +76,6 @@ class ScriptCompiler:
         self.task_order = self._discover_runnable_task_names()
         self.has_dynamic_tasks = len(self.task_order) > 1
         self.empty_task = TaskDef(name="", base_name=None, vars=[], consts=[], functions=[])
-        # The multi-runtime flag is threaded through the compiler now so we can
-        # introduce faithful multi-GTASK lowering incrementally without
-        # destabilizing the current single-task backend. Until that work lands,
-        # both modes share the existing lowering path.
 
         self._validate_reserved_task_names()
 
@@ -102,73 +95,27 @@ class ScriptCompiler:
         if not self.has_dynamic_tasks:
             self.active_task_location = None
             self.global_prev_task_location = None
-        elif self.task_runtime_mode == "multi":
+        else:
             self.active_task_location = VarLocation("global", 0, "int")
             self.global_prev_task_location = VarLocation("global", 1, "int")
-        else:
-            self.active_task_location = VarLocation("task", 0, "int")
-            self.global_prev_task_location = VarLocation("task", 1, "int")
-        self.event_signatures, self.event_wrapper_labels = self._build_event_wrappers()
 
     def compile(self) -> tuple[AsmScript, list[tuple[int, str]]]:
         self._compile_main()
         self._compile_task_functions()
-        self._compile_event_wrappers()
         self._compile_module_init()
         self._compile_module_functions()
         return self.build_script_header(), self.asm.render()
 
     def build_script_header(self) -> AsmScript:
-        if self.task_runtime_mode == "multi":
-            return self._build_multi_task_script_header()
-        return self._build_simple_script_header()
-
-    def _build_simple_script_header(self) -> AsmScript:
         run_op_label = "main"
-        init_symbol = self.main_task_runtime.method_symbols.get("init")
-        if init_symbol is not None and not self.has_dynamic_tasks and not self._build_module_init_body():
-            run_op_label = init_symbol.label
-
-        events = []
-        for name, event_id in EVENT_METHODS.items():
-            if self.has_dynamic_tasks:
-                wrapper_label = self.event_wrapper_labels.get(name)
-                if wrapper_label is None:
-                    continue
-                event_types = self.event_signatures[name]
-                events.append(TaskEvent(event_id, wrapper_label, event_types))
-                continue
+        tasks: list[TaskInfo] = []
+        root_events: list[TaskEvent] = []
+        for name in self.ROOT_EVENT_ORDER:
             symbol = self.main_task_runtime.method_symbols.get(name)
             if symbol is None:
                 continue
             event_types = tuple(param_type for _, param_type in symbol.params)
-            events.append(TaskEvent(event_id, symbol.label, event_types))
-
-        return AsmScript(
-            strings=tuple(self.string_pool),
-            imports=tuple(self.import_table),
-            run_op_label=run_op_label,
-            run_task=0,
-            tasks=(
-                TaskInfo(
-                    vars=tuple(type_name for _, type_name in self.task_vars),
-                    params=0,
-                    events=tuple(events),
-                ),
-            ),
-            global_vars=tuple(),
-        )
-
-    def _build_multi_task_script_header(self) -> AsmScript:
-        run_op_label = "main"
-        tasks: list[TaskInfo] = []
-        # Multi-GTASK scripts already expose event handlers on the concrete
-        # GTASK entries. Adding script-level root event wrappers on top of that
-        # makes blocking native calls (for example FollowPath) re-enter through
-        # a second, manually-dispatched event surface with a different stack
-        # contract. Keep root events out of the multi header and let the engine
-        # dispatch to the active GTASK directly.
-        root_events: list[TaskEvent] = []
+            root_events.append(TaskEvent(EVENT_METHODS[name], symbol.label, event_types))
 
         for runtime in self.task_runtimes:
             init_symbol = runtime.method_symbols.get("init")
@@ -179,13 +126,15 @@ class ScriptCompiler:
                     params += 1
             events: list[TaskEvent] = []
             for name, event_id in EVENT_METHODS.items():
+                if runtime is self.main_task_runtime and name in self.ROOT_COMMON_EVENTS:
+                    continue
                 symbol = runtime.method_symbols.get(name)
                 if symbol is None:
                     continue
                 event_types = tuple(param_type for _, param_type in symbol.params)
                 events.append(TaskEvent(event_id, symbol.label, event_types))
 
-            task_vars = self._build_multi_task_header_vars(runtime.name)
+            task_vars = self._build_task_header_vars(runtime.name)
             tasks.append(
                 TaskInfo(
                     vars=task_vars,
@@ -204,7 +153,7 @@ class ScriptCompiler:
             root_events=tuple(root_events),
         )
 
-    def _build_multi_task_header_vars(self, task_name: str) -> tuple[str, ...]:
+    def _build_task_header_vars(self, task_name: str) -> tuple[str, ...]:
         return tuple(self._canonical_type_name(type_name) for _, type_name in self._build_effective_task_vars(task_name))
 
     def get_task_runtime(self, task_name: str) -> TaskRuntimeInfo:
@@ -251,11 +200,9 @@ class ScriptCompiler:
             seen.add(task_name)
             discovered.append(task_name)
 
-        if self.task_runtime_mode == "multi":
-            return self._reorder_multi_task_names(discovered)
-        return discovered
+        return self._reorder_task_names(discovered)
 
-    def _reorder_multi_task_names(self, discovered: list[str]) -> list[str]:
+    def _reorder_task_names(self, discovered: list[str]) -> list[str]:
         discovery_index = {name: index for index, name in enumerate(discovered)}
 
         def sort_key(task_name: str) -> tuple[int, int, int]:
@@ -620,63 +567,6 @@ class ScriptCompiler:
     def _build_runtime_state(
         self,
     ) -> tuple[list[tuple[str, str]], list[TaskRuntimeInfo], dict[str, dict[str, VarLocation]], list[tuple[str, str]]]:
-        if self.task_runtime_mode == "multi":
-            return self._build_multi_runtime_state()
-        return self._build_simple_runtime_state()
-
-    def _build_simple_runtime_state(
-        self,
-    ) -> tuple[list[tuple[str, str]], list[TaskRuntimeInfo], dict[str, dict[str, VarLocation]], list[tuple[str, str]]]:
-        task_vars: list[tuple[str, str]] = []
-        runtimes: list[TaskRuntimeInfo] = []
-        module_var_slots: dict[str, dict[str, VarLocation]] = {}
-        next_slot = 0
-
-        if self.has_dynamic_tasks:
-            task_vars.append((self.ACTIVE_TASK_SLOT_NAME, "int"))
-            task_vars.append((self.GLOBAL_PREV_TASK_SLOT_NAME, "int"))
-            next_slot = 2
-
-        for module in self.imported_modules.values():
-            slots: dict[str, VarLocation] = {}
-            for var in module.vars:
-                canonical_type = self._canonical_type_name(var.type_name)
-                slots[var.name] = VarLocation("module", next_slot, canonical_type)
-                task_vars.append((f"{module.name}.{var.name}", canonical_type))
-                next_slot += 1
-            module_var_slots[module.name] = slots
-
-        for task_id, task_name in enumerate(self.task_order):
-            effective_var_names = self._build_effective_task_vars(task_name)
-            var_slots: dict[str, VarLocation] = {}
-            for name, type_name in effective_var_names:
-                canonical_type = self._canonical_type_name(type_name)
-                var_slots[name] = VarLocation("task", next_slot, canonical_type)
-                task_vars.append((f"{task_name}.{name}", canonical_type))
-                next_slot += 1
-
-            effective_task = self._build_effective_task_def(task_name)
-            base_effective_task = self._build_base_effective_task_def(task_name)
-            effective_prefix = f"task_{task_id}" if self.has_dynamic_tasks else "task"
-            super_prefix = f"task_{task_id}_super" if self.has_dynamic_tasks else "base"
-            runtimes.append(
-                TaskRuntimeInfo(
-                    name=task_name,
-                    task_id=task_id,
-                    effective_task=effective_task,
-                    base_effective_task=base_effective_task,
-                    var_slots=var_slots,
-                    const_values=self.named_task_const_values[task_name],
-                    method_symbols=self._build_task_symbols(effective_task, effective_prefix),
-                    super_symbols=self._build_task_symbols(base_effective_task, super_prefix),
-                )
-            )
-
-        return task_vars, runtimes, module_var_slots, []
-
-    def _build_multi_runtime_state(
-        self,
-    ) -> tuple[list[tuple[str, str]], list[TaskRuntimeInfo], dict[str, dict[str, VarLocation]], list[tuple[str, str]]]:
         task_vars: list[tuple[str, str]] = []
         global_vars: list[tuple[str, str]] = []
         runtimes: list[TaskRuntimeInfo] = []
@@ -818,35 +708,6 @@ class ScriptCompiler:
                 kind="task_method",
             )
         return out
-
-    def _build_event_wrappers(self) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
-        if not self.has_dynamic_tasks:
-            return {}, {}
-
-        event_signatures: dict[str, tuple[str, ...]] = {}
-        wrapper_labels: dict[str, str] = {}
-
-        for event_name in EVENT_METHODS:
-            found_signature: Optional[tuple[str, ...]] = None
-            for runtime in self.task_runtimes:
-                symbol = runtime.method_symbols.get(event_name)
-                if symbol is None:
-                    continue
-                signature = tuple(param_type for _, param_type in symbol.params)
-                if found_signature is None:
-                    found_signature = signature
-                    continue
-                if signature != found_signature:
-                    raise ValueError(
-                        f"Event method '{event_name}' has incompatible signatures across tasks: "
-                        f"{found_signature} vs {signature}"
-                    )
-            if found_signature is None:
-                continue
-            event_signatures[event_name] = found_signature
-            wrapper_labels[event_name] = f"event_{event_name}"
-
-        return event_signatures, wrapper_labels
 
     def _compile_main(self) -> None:
         init_symbol = self.main_task_runtime.method_symbols.get("init")
@@ -1001,34 +862,6 @@ class ScriptCompiler:
         )
         ctx.compile()
 
-    def _compile_event_wrappers(self) -> None:
-        if not self.has_dynamic_tasks:
-            return
-        for event_name, wrapper_label in self.event_wrapper_labels.items():
-            param_types = self.event_signatures[event_name]
-            self.asm.mark(wrapper_label)
-            for runtime in self.task_runtimes:
-                symbol = runtime.method_symbols.get(event_name)
-                if symbol is None:
-                    continue
-                match_label = self._new_label(f"{event_name}_match")
-                next_label = self._new_label(f"{event_name}_next")
-                self._emit_push_location(self.active_task_location)
-                self.asm.emit(
-                    f"IF (Stack[-1] == {runtime.task_id}) "
-                    f"GOTO {{{match_label}}}; Pop(1)"
-                )
-                self.asm.emit(f"GOTO {{{next_label}}}")
-                self.asm.mark(match_label)
-                param_refs = tuple(self._event_wrapper_param_ref(index, len(param_types)) for index in range(len(param_types)))
-                self._emit_internal_call_by_refs(symbol.label, symbol.params, param_refs)
-                self.asm.emit("Return(); Pop(0)")
-                self.asm.mark(next_label)
-            self.asm.emit("Return(); Pop(0)")
-
-    def _event_wrapper_param_ref(self, index: int, param_count: int) -> str:
-        return f"Stack[-{param_count - index}]"
-
     def _emit_internal_call_by_refs(
         self,
         label: str,
@@ -1039,7 +872,7 @@ class ScriptCompiler:
             raise ValueError(f"Internal call for {label} expected {len(params)} refs, got {len(arg_refs)}")
 
         if params:
-            slot_types = ", ".join(param_type for _, param_type in params)
+            slot_types = ", ".join(self._canonical_type_name(param_type) for _, param_type in params)
             self.asm.emit(f"PushEmpty({slot_types})")
             for index, arg_ref in enumerate(arg_refs):
                 target_offset = len(params) - index
@@ -1062,9 +895,6 @@ class ScriptCompiler:
         return f"Stack[-{offset + delta}]"
 
     def _emit_stack_move(self, dest_ref: str, src_ref: str) -> None:
-        if self._is_regular_stack_ref(dest_ref) and self._is_regular_stack_ref(src_ref):
-            self.asm.emit(f"{src_ref} = {dest_ref}")
-            return
         self.asm.emit(f"{dest_ref} = {src_ref}")
 
     def _is_regular_stack_ref(self, ref_text: str) -> bool:
@@ -1119,9 +949,8 @@ class ScriptCompiler:
 def compile_program(
     program: Program,
     source_path: Path,
-    task_runtime_mode: str = "simple",
 ) -> tuple[AsmScript, list[tuple[int, str]], Callable[[str], int]]:
-    compiler = ScriptCompiler(program, source_path, task_runtime_mode=task_runtime_mode)
+    compiler = ScriptCompiler(program, source_path)
     script, instructions = compiler.compile()
     return script, instructions, compiler.asm.addr
 

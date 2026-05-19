@@ -65,7 +65,7 @@ class FunctionCompileContext:
         self.global_symbols = global_symbols or {}
         self.locals = self._collect_locals(symbol.body)
         self.hidden_local_types: list[str] = []
-        if owner.task_runtime_mode == "multi" and call_mode == "internal":
+        if call_mode == "internal":
             self.hidden_local_types.extend(type_name for _, _, type_name in self.locals)
         self.local_decl_locations = {
             decl_key: VarLocation("local", len(self.hidden_local_types) + index, type_name)
@@ -95,7 +95,10 @@ class FunctionCompileContext:
         if self.call_mode == "event" and self.symbol.params and not self.locals:
             self.asm.emit("PushEmpty()")
         if self.hidden_local_types or self.locals:
-            local_types = ", ".join([*self.hidden_local_types, *(type_name for _, _, type_name in self.locals)])
+            local_types = ", ".join(
+                self.owner._canonical_type_name(type_name)
+                for type_name in [*self.hidden_local_types, *(type_name for _, _, type_name in self.locals)]
+            )
             self.asm.emit(f"PushEmpty({local_types})")
 
         for stmt in self.symbol.body:
@@ -386,7 +389,8 @@ class FunctionCompileContext:
 
         slot_types: list[str] = [target.return_type]
         slot_types.extend(param_type for _, param_type in target.params)
-        self.asm.emit(f"PushEmpty({', '.join(slot_types)})")
+        canonical_slot_types = [self.owner._canonical_type_name(type_name) for type_name in slot_types]
+        self.asm.emit(f"PushEmpty({', '.join(canonical_slot_types)})")
         self.temp_depth += len(slot_types)
 
         for arg_index, arg_expr in enumerate(args):
@@ -597,7 +601,7 @@ class FunctionCompileContext:
                 ">=": ">=",
                 "<=": "<=",
             }
-            if left_location is not None:
+            if left_location is not None and left_location.kind != "global":
                 left_ref = self.ref_for_location_with_extra(left_location, 1)
                 self.compile_expr(expr.right)
                 if expr.op in arithmetic_ops:
@@ -607,7 +611,7 @@ class FunctionCompileContext:
                     self.asm.emit(f"Pop(1); Push((bool) {left_ref} {compare_ops[expr.op]} Stack[-1])")
                     return result_type
 
-            if right_location is not None:
+            if right_location is not None and right_location.kind != "global":
                 right_ref = self.ref_for_location_with_extra(right_location, 1)
                 self.compile_expr(expr.left)
                 if expr.op in arithmetic_ops:
@@ -751,10 +755,6 @@ class FunctionCompileContext:
 
     def emit_run_call(self, expr: RunCall, expect_result: bool) -> str:
         runtime, target = self.owner.build_run_call_target(expr.task_name)
-        if self.owner.task_runtime_mode != "multi":
-            if self.owner.active_task_location is not None:
-                self.emit_store_inline(self.owner.active_task_location, f"(int) {runtime.task_id}")
-            return self.emit_internal_call(target, expr.args, expect_result)
 
         if target.label is None:
             raise ValueError(f"Run target {target.name} has no label")
@@ -765,10 +765,11 @@ class FunctionCompileContext:
         if target.return_type != "void":
             slot_types.append(target.return_type)
         slot_types.extend(param_type for _, param_type in target.params)
+        canonical_slot_types = [self.owner._canonical_type_name(type_name) for type_name in slot_types]
         used_scope_marker = False
 
         if slot_types:
-            self.asm.emit(f"PushEmpty({', '.join(slot_types)})")
+            self.asm.emit(f"PushEmpty({', '.join(canonical_slot_types)})")
             self.temp_depth += len(slot_types)
         elif not expr.args:
             self.asm.emit("PushEmpty()")
@@ -857,11 +858,12 @@ class FunctionCompileContext:
         if target.return_type != "void":
             slot_types.append(target.return_type)
         slot_types.extend(param_type for _, param_type in target.params)
+        canonical_slot_types = [self.owner._canonical_type_name(type_name) for type_name in slot_types]
 
         arg_pop = len(target.params)
         used_scope_marker = False
         if slot_types:
-            self.asm.emit(f"PushEmpty({', '.join(slot_types)})")
+            self.asm.emit(f"PushEmpty({', '.join(canonical_slot_types)})")
             self.temp_depth += len(slot_types)
         elif not args:
             self.asm.emit("PushEmpty()")
@@ -982,6 +984,8 @@ class FunctionCompileContext:
             left_location = self.try_direct_location(expr.left)
             right_location = self.try_direct_location(expr.right)
             if left_location is not None and right_location is not None:
+                if left_location.kind == "global" or right_location.kind == "global":
+                    return False
                 left_ref = self.ref_for_location(left_location)
                 right_ref = self.ref_for_location(right_location)
                 if expr.op in {"==", "!=", ">", "<", ">=", "<="}:
@@ -1355,13 +1359,13 @@ class FunctionCompileContext:
 
         left_location = self.try_direct_location(expr.left)
         right_location = self.try_direct_location(expr.right)
-        if left_location is not None:
+        if left_location is not None and left_location.kind != "global":
             left_ref = self.ref_for_location_with_extra(left_location, 1)
             self.compile_expr(expr.right)
             self.asm.emit(f"Pop(1); Push({left_ref} | Stack[-1]);")
             return "float"
 
-        if right_location is not None:
+        if right_location is not None and right_location.kind != "global":
             right_ref = self.ref_for_location_with_extra(right_location, 1)
             self.compile_expr(expr.left)
             self.asm.emit(f"Pop(1); Push(Stack[-1] | {right_ref});")
@@ -1381,13 +1385,13 @@ class FunctionCompileContext:
 
         left_location = self.try_direct_location(expr.left)
         right_location = self.try_direct_location(expr.right)
-        if left_location is not None:
+        if left_location is not None and left_location.kind != "global":
             left_ref = self.ref_for_location_with_extra(left_location, 1)
             self.compile_expr(expr.right)
             self.asm.emit(f"Pop(1); Push({left_ref} ^ Stack[-1]);")
             return "cvector"
 
-        if right_location is not None:
+        if right_location is not None and right_location.kind != "global":
             right_ref = self.ref_for_location_with_extra(right_location, 1)
             self.compile_expr(expr.left)
             self.asm.emit(f"Pop(1); Push(Stack[-1] ^ {right_ref});")

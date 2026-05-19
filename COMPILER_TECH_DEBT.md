@@ -2,7 +2,7 @@
 
 This file tracks known compiler/runtime compatibility debt that should be fixed in the compiler itself rather than left as source-level workarounds.
 
-## 1. `FuncExist` / object introspection path is not reliable
+## 1. `FuncExist` / object introspection path is still under-proven
 
 - Symptom: runtime `Type mismatch in 'FuncExist'` on valid object checks.
 - Impact: helper code that defensively checks for methods or capabilities is fragile.
@@ -11,7 +11,7 @@ This file tracks known compiler/runtime compatibility debt that should be fixed 
   - add focused regression tests for `FuncExist` on event arguments, locals, task fields, and module-returned objects
   - compare emitted ASM against reference disassemblies for identical call shapes
 
-## 2. Object method call lowering still has stack/reference edge cases
+## 2. Object method call lowering needs broader reference coverage
 
 - Symptom: some valid object calls work only after source-level simplification.
 - Impact: method calls on locals, temporaries, and helper-returned objects are not equally trustworthy.
@@ -20,46 +20,59 @@ This file tracks known compiler/runtime compatibility debt that should be fixed 
   - add regression coverage for object calls on function args, locals, task fields, and nested helper results
   - audit `ref_for_location*` use in all object-call code paths
 
-## 3. Helper return paths for `Vector` values are still fragile
+## 3. Helper return paths need a permanent regression suite
 
-- Symptom: source-level inline locator reads were more reliable than helper functions returning `Vector`.
-- Impact: apparently valid code such as `local v = SomeVectorHelper(...)` can be less stable than direct inline code.
-- Likely area: return-slot materialization and assignment of `Vector` results into locals/temporaries.
+- Symptom: return-slot bugs can make semantically equivalent helper-based code behave differently from inline code.
+- Impact: valid code such as `local value = SomeHelper(...)` can regress when values cross helper/local boundaries.
+- Likely area: return-slot materialization and assignment of `float`, `bool`, `object`, and `Vector` values into locals/temporaries.
 - Follow-up:
-  - add regression tests for `Vector` return values assigned to locals, returned again, and passed through helper chains
-  - verify emitted ASM against engine expectations for `Vector` return slots
+  - keep fixtures for helper-returned `Vector` and `object` values assigned to locals and passed to native calls
+  - add equivalent coverage for `float` and `bool` helper returns
+  - verify emitted ASM against engine expectations for return slots and cleanup
 
-## 4. Temporary value materialization is still under-tested
+## 4. `Vector` type aliases must stay canonical in generated ASM
 
-- Symptom: several bugs only appeared when values crossed through an extra local or helper boundary.
-- Impact: code that is semantically equivalent can behave differently depending on whether a value is inlined or first stored.
-- Likely area: generic assignment/move lowering and typed temporary initialization.
+- Symptom: DSL type names can accidentally leak into ASM type slots if new code paths skip canonicalization.
+- Impact: `Vector` in `PushEmpty(...)` / task `Vars = (...)` is invalid where the engine expects `cvector`.
+- Likely area: every code path that emits type lists for locals, params, task vars, helper call slots, and root/task events.
 - Follow-up:
-  - add matrix tests for `int`, `float`, `bool`, `object`, and `Vector` materialization into locals
-  - include both direct expressions and helper-returned expressions
+  - keep grep-style regression checks for generated ASM
+  - centralize type-list rendering so all emitted slot types pass through one canonicalization helper
 
-## 5. Internal `void` call stack discipline needs permanent coverage
+## 5. Internal call stack discipline needs permanent coverage
 
 - Symptom: earlier builds emitted extra cleanup after internal `void` calls and corrupted stack state.
 - Impact: subtle runtime corruption in hot paths.
-- Likely area: internal `Call2` emission for no-return helper functions.
+- Likely area: internal `Call2` emission for no-return helper functions, returned helper values, and no-arg `PushEmpty()` scope markers.
 - Follow-up:
   - add regression tests for internal `void` calls with `0`, `1`, and multiple args
-  - assert emitted ASM matches the expected no-extra-pop shape
+  - add regression tests for non-void helper calls followed by immediate local store
+  - assert emitted ASM matches expected return-slot and no-extra-pop shapes
 
-## 6. Context-specific event aliasing is still a soft spot
+## 6. Event registration semantics need stricter tests
 
-- Symptom: some event ids are intentionally reused across different script contexts.
-- Impact: a single global event map can become ambiguous if mixed contexts are compiled through the same assumptions.
-- Likely area: event registration / event-id mapping.
+- Symptom: root events and active task events have different runtime contracts.
+- Impact: registering a handler on the wrong surface can compile successfully but fail at runtime.
+- Likely area: root event selection, task event selection, and common actor damage/property handlers.
 - Follow-up:
-  - either split event maps by script context or add compile-time conflict guards
-  - add tests for actor-style and UI-style event sets
+  - add fixtures that assert root `Events:` vs `GlobalTasks:` event placement
+  - add tests for actor-style damage/property events, task-local cancellation events, and UI-style events
+  - document which event handlers are intentionally root-level
 
-## 7. More runtime-focused regression tests are needed
+## 7. Multi-task runtime is now the only backend, but still needs cleanup
 
-- Symptom: many issues only surfaced in-game, not during parse or compile smoke tests.
-- Impact: compile success currently overstates compatibility.
+- Symptom: the old runtime switch was removed after promoting the multi-task lowering model.
+- Impact: docs, test names, helper names, and CLI compatibility text can still imply multiple backends.
 - Follow-up:
-  - create minimal source fixtures for the compiler issues above
-  - keep a small suite of "reference-sensitive" tests for object introspection, vectors, and task/runtime stack behavior
+  - remove or rename remaining "multi" wording where it no longer describes an alternative backend
+  - decide whether to remove the deprecated `--task-runtime multi` CLI option after downstream scripts are updated
+  - add a short architecture note for root events, task events, globals, and task-local stacks
+
+## 8. More runtime-focused regression tests are needed
+
+- Symptom: many issues only surface in-game, not during parse or compile smoke tests.
+- Impact: compile success currently overstates runtime compatibility.
+- Follow-up:
+  - keep a small suite of reference-sensitive compile fixtures
+  - add lightweight static checks for generated ASM hazards
+  - maintain a manual in-game smoke checklist for events, object calls, vectors, task switching, and module globals
